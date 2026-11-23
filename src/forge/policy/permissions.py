@@ -93,7 +93,7 @@ class PermissionEngine:
             target = args.get("path", "")
             console.print(f"\n[bold yellow][Permission Required][/bold yellow] {tool_name} -> [cyan]{target}[/cyan]")
 
-        choice = console.input("Allow? [y]es / [n]o / [a]lways for this tool: ").strip().lower()
+        choice = console.input("Allow? (y)es / (n)o / (a)lways for this tool: ").strip().lower()
         if choice == "y":
             return True, "Approved by user"
         if choice == "a":

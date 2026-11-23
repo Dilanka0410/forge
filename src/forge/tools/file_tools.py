@@ -1,6 +1,7 @@
 import hashlib
 from pathlib import Path
 from forge.sandbox.guard import validate_path
+from forge.state.checkpoints import snapshot_file
 
 _READ_HASHES: dict[str, str] = {}
 
@@ -51,6 +52,7 @@ def write_file(path: str, content: str) -> dict:
     if err := _check_stale(p):
         return {"error": err}
 
+    snapshot_file(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     _READ_HASHES[str(p)] = _file_hash(p)
@@ -76,6 +78,7 @@ def edit_file(path: str, old_string: str, new_string: str) -> dict:
     if count > 1:
         return {"error": f"old_string matched {count} times (must be unique). Include more surrounding lines."}
 
+    snapshot_file(p)
     new_text = text.replace(old_string, new_string, 1)
     p.write_text(new_text, encoding="utf-8")
     _READ_HASHES[str(p)] = _file_hash(p)

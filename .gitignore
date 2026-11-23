@@ -19,3 +19,4 @@ Thumbs.db
 
 *.egg-info/
 .forge/last_session.json
+.forge/

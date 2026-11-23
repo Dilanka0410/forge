@@ -4,7 +4,9 @@ from forge.tools.file_tools import read_file, write_file, edit_file
 from forge.tools.search_tools import glob_files, grep_search
 from forge.tools.shell_tool import run_shell
 from forge.orchestrator.subagents import run_subagent
+from forge.memory.store import remember_fact, recall_facts
 from forge.policy.permissions import PermissionEngine
+from forge.policy.hooks import run_hooks
 
 TOOL_SCHEMAS = [
     {
@@ -111,14 +113,38 @@ TOOL_SCHEMAS = [
                     "role_type": {
                         "type": "string",
                         "enum": ["explorer", "planner", "reviewer"],
-                        "description": "Type of subagent to spawn",
                     },
-                    "task_description": {
-                        "type": "string",
-                        "description": "Detailed task instructions for the subagent",
-                    },
+                    "task_description": {"type": "string"},
                 },
                 "required": ["role_type", "task_description"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Remember",
+            "description": "Persist an important project fact, convention, or decision across future sessions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "value": {"type": "string"},
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Recall",
+            "description": "Retrieve saved persistent project memories.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "default": ""},
+                },
             },
         },
     },
@@ -132,6 +158,8 @@ TOOL_MAP: dict[str, Callable] = {
     "Grep": grep_search,
     "Bash": run_shell,
     "Delegate": run_subagent,
+    "Remember": remember_fact,
+    "Recall": recall_facts,
 }
 
 permission_engine = PermissionEngine()
@@ -146,14 +174,18 @@ def execute_tool(name: str, arguments_json: str) -> str:
     except Exception as e:
         return json.dumps({"error": f"Invalid JSON arguments: {e}"})
 
-    # Delegate subagent is read-only, so auto-allow; others go through PermissionEngine
-    if name != "Delegate":
+    if name not in ("Delegate", "Recall"):
         allowed, reason = permission_engine.check(name, args)
         if not allowed:
             return json.dumps({"error": reason})
 
+    hook_ok, hook_msg = run_hooks("pre_tool", name, args)
+    if not hook_ok:
+        return json.dumps({"error": hook_msg})
+
     try:
         result = func(**args)
+        run_hooks("post_tool", name, args)
         return json.dumps(result)
     except Exception as e:
         return json.dumps({"error": f"Tool execution failed: {e}"})

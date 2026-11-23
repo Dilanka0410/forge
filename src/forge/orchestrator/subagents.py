@@ -1,3 +1,6 @@
+import os
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
 import json
 from crewai import Agent, Task, Crew, LLM
 from crewai.tools import tool
@@ -45,6 +48,7 @@ ROLE_CONFIGS = {
 def run_subagent(role_type: str, task_description: str) -> dict:
     """CrewAI isolated subagent එකක් spawn කරලා task එක run කරනවා (FR-07)."""
     config = ROLE_CONFIGS.get(role_type.lower(), ROLE_CONFIGS["explorer"])
+    last_err = "Unknown error"
 
     for model_name in ("openai/gpt-4o-mini", "groq/llama-3.3-70b-versatile"):
         try:
