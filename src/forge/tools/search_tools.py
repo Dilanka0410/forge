@@ -1,16 +1,23 @@
 import re
 from pathlib import Path
+from forge.sandbox.guard import validate_path, SENSITIVE_FILENAMES
 
 IGNORE_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".pytest_cache"}
 
 
 def _is_ignored(path: Path) -> bool:
+    if path.name.lower() in SENSITIVE_FILENAMES:
+        return True
     return any(part in IGNORE_DIRS for part in path.parts)
 
 
 def glob_files(pattern: str, path: str = ".") -> dict:
     """Pattern එකට ගැළපෙන files හොයනවා (උදා: '**/*.py')."""
-    base = Path(path).resolve()
+    try:
+        base = validate_path(path)
+    except PermissionError as e:
+        return {"error": str(e)}
+
     if not base.exists():
         return {"error": f"Directory not found: {path}"}
 
@@ -26,7 +33,11 @@ def glob_files(pattern: str, path: str = ".") -> dict:
 
 def grep_search(pattern: str, path: str = ".", file_glob: str = "*") -> dict:
     """Files ඇතුළේ text හෝ regex pattern එකක් search කරනවා."""
-    base = Path(path).resolve()
+    try:
+        base = validate_path(path)
+    except PermissionError as e:
+        return {"error": str(e)}
+
     if not base.exists():
         return {"error": f"Path not found: {path}"}
 

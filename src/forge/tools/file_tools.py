@@ -1,9 +1,7 @@
-#AI Agent එකකට Files Read, Write සහ Edit කරන්න පුළුවන් File Management Tools 3ක් හදන එක.
-
 import hashlib
 from pathlib import Path
+from forge.sandbox.guard import validate_path
 
-# මේ session එකේදී Read කරපු files වල content hash මතක තියාගන්න dictionary එක (FR-03)
 _READ_HASHES: dict[str, str] = {}
 
 
@@ -13,7 +11,11 @@ def _file_hash(path: Path) -> str:
 
 def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> dict:
     """File එකක් කියවලා line numbers එක්ක return කරනවා."""
-    p = Path(path).resolve()
+    try:
+        p = validate_path(path)
+    except PermissionError as e:
+        return {"error": str(e)}
+
     if not p.exists():
         return {"error": f"File not found: {path}. Check the path using Glob."}
 
@@ -41,7 +43,11 @@ def _check_stale(p: Path) -> str | None:
 
 def write_file(path: str, content: str) -> dict:
     """අලුත් file එකක් හදනවා හෝ තියෙන එකක් සම්පූර්ණයෙන්ම overwrite කරනවා."""
-    p = Path(path).resolve()
+    try:
+        p = validate_path(path)
+    except PermissionError as e:
+        return {"error": str(e)}
+
     if err := _check_stale(p):
         return {"error": err}
 
@@ -53,7 +59,11 @@ def write_file(path: str, content: str) -> dict:
 
 def edit_file(path: str, old_string: str, new_string: str) -> dict:
     """File එකේ හරියටම ගැළපෙන (unique) කොටසක් විතරක් replace කරනවා."""
-    p = Path(path).resolve()
+    try:
+        p = validate_path(path)
+    except PermissionError as e:
+        return {"error": str(e)}
+
     if not p.exists():
         return {"error": f"File not found: {path}"}
     if err := _check_stale(p):

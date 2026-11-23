@@ -1,8 +1,8 @@
 import subprocess
 from pathlib import Path
+from forge.sandbox.guard import WORKSPACE_ROOT
 
-# Persistent working directory state (FR-02)
-_CURRENT_CWD: Path = Path.cwd().resolve()
+_CURRENT_CWD: Path = WORKSPACE_ROOT
 
 
 def run_shell(command: str, timeout: int = 30) -> dict:
@@ -10,10 +10,11 @@ def run_shell(command: str, timeout: int = 30) -> dict:
     global _CURRENT_CWD
     cmd = command.strip()
 
-    # 'cd folder_name' වගේ command එකක් ආවොත් directory එක update කරගන්නවා
     if cmd.startswith("cd ") and "&&" not in cmd and ";" not in cmd:
         target = cmd[3:].strip().strip('"').strip("'")
         new_dir = (_CURRENT_CWD / target).resolve()
+        if new_dir != WORKSPACE_ROOT and WORKSPACE_ROOT not in new_dir.parents:
+            return {"error": f"Sandbox Blocked: Cannot cd outside workspace ({WORKSPACE_ROOT})."}
         if new_dir.is_dir():
             _CURRENT_CWD = new_dir
             return {"stdout": f"Changed directory to {_CURRENT_CWD}", "stderr": "", "exit_code": 0}

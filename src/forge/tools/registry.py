@@ -3,6 +3,7 @@ from typing import Callable
 from forge.tools.file_tools import read_file, write_file, edit_file
 from forge.tools.search_tools import glob_files, grep_search
 from forge.tools.shell_tool import run_shell
+from forge.orchestrator.subagents import run_subagent
 from forge.policy.permissions import PermissionEngine
 
 TOOL_SCHEMAS = [
@@ -99,6 +100,28 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "Delegate",
+            "description": "Spawn an isolated CrewAI subagent ('explorer', 'planner', or 'reviewer') to investigate code, plan changes, or audit security.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role_type": {
+                        "type": "string",
+                        "enum": ["explorer", "planner", "reviewer"],
+                        "description": "Type of subagent to spawn",
+                    },
+                    "task_description": {
+                        "type": "string",
+                        "description": "Detailed task instructions for the subagent",
+                    },
+                },
+                "required": ["role_type", "task_description"],
+            },
+        },
+    },
 ]
 
 TOOL_MAP: dict[str, Callable] = {
@@ -108,6 +131,7 @@ TOOL_MAP: dict[str, Callable] = {
     "Glob": glob_files,
     "Grep": grep_search,
     "Bash": run_shell,
+    "Delegate": run_subagent,
 }
 
 permission_engine = PermissionEngine()
@@ -122,10 +146,11 @@ def execute_tool(name: str, arguments_json: str) -> str:
     except Exception as e:
         return json.dumps({"error": f"Invalid JSON arguments: {e}"})
 
-    # FR-04 Permission Check
-    allowed, reason = permission_engine.check(name, args)
-    if not allowed:
-        return json.dumps({"error": reason})
+    # Delegate subagent is read-only, so auto-allow; others go through PermissionEngine
+    if name != "Delegate":
+        allowed, reason = permission_engine.check(name, args)
+        if not allowed:
+            return json.dumps({"error": reason})
 
     try:
         result = func(**args)
