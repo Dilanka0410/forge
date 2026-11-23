@@ -1,6 +1,8 @@
 import json
 from typing import Callable
 from forge.tools.file_tools import read_file, write_file, edit_file
+from forge.tools.search_tools import glob_files, grep_search
+from forge.tools.shell_tool import run_shell
 
 TOOL_SCHEMAS = [
     {
@@ -50,12 +52,61 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "Glob",
+            "description": "Find files matching a glob pattern (e.g., '**/*.py').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "default": "."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Grep",
+            "description": "Search for a text or regex pattern inside files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "default": "."},
+                    "file_glob": {"type": "string", "default": "*"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "description": "Run a shell command in the project workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer", "default": 30},
+                },
+                "required": ["command"],
+            },
+        },
+    },
 ]
 
 TOOL_MAP: dict[str, Callable] = {
     "Read": read_file,
     "Write": write_file,
     "Edit": edit_file,
+    "Glob": glob_files,
+    "Grep": grep_search,
+    "Bash": run_shell,
 }
 
 
