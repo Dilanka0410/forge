@@ -1,0 +1,1 @@
+- Always use Python 3.12 type hints.
