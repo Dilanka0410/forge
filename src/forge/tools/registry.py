@@ -3,6 +3,7 @@ from typing import Callable
 from forge.tools.file_tools import read_file, write_file, edit_file
 from forge.tools.search_tools import glob_files, grep_search
 from forge.tools.shell_tool import run_shell
+from forge.policy.permissions import PermissionEngine
 
 TOOL_SCHEMAS = [
     {
@@ -109,6 +110,8 @@ TOOL_MAP: dict[str, Callable] = {
     "Bash": run_shell,
 }
 
+permission_engine = PermissionEngine()
+
 
 def execute_tool(name: str, arguments_json: str) -> str:
     func = TOOL_MAP.get(name)
@@ -116,6 +119,15 @@ def execute_tool(name: str, arguments_json: str) -> str:
         return json.dumps({"error": f"Unknown tool: {name}"})
     try:
         args = json.loads(arguments_json) if arguments_json else {}
+    except Exception as e:
+        return json.dumps({"error": f"Invalid JSON arguments: {e}"})
+
+    # FR-04 Permission Check
+    allowed, reason = permission_engine.check(name, args)
+    if not allowed:
+        return json.dumps({"error": reason})
+
+    try:
         result = func(**args)
         return json.dumps(result)
     except Exception as e:

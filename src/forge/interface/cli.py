@@ -1,16 +1,22 @@
+from dotenv import load_dotenv
+load_dotenv()
+
 import typer
 from rich.console import Console
 from forge.orchestrator.router import ModelRouter, BudgetExceededError
 from forge.orchestrator.loop import AgentLoop
+from forge.policy.permissions import PermissionMode
+from forge.tools.registry import permission_engine
 
 app = typer.Typer(help="FORGE - Agentic AI Coding CLI")
 console = Console()
 
-# ඔයා ගාව තියෙන API keys අනුව මේ models දෙක වෙනස් කරගන්න පුළුවන්
 DEFAULT_MODELS = [
     "openai/gpt-4o-mini",
     "groq/llama-3.3-70b-versatile",
 ]
+
+
 @app.command()
 def main(
     prompt: str | None = typer.Argument(None, help="Goal in natural language"),
@@ -24,11 +30,15 @@ def main(
         if not prompt:
             console.print("[red]Error: -p mode requires a prompt.[/red]")
             raise typer.Exit(code=2)
+        permission_engine.mode = PermissionMode.BYPASS
         reply = agent.run_turn(prompt)
         console.print(reply)
         return
 
-    console.print("[bold green]FORGE Interactive Mode[/bold green] (Type '/cost' for cost, 'exit' to quit)")
+    console.print(
+        "[bold green]FORGE Interactive Mode[/bold green] "
+        "(Commands: '/mode', '/cost', 'exit')"
+    )
 
     if prompt:
         console.print(f"\n[bold cyan]You:[/bold cyan] {prompt}")
@@ -43,8 +53,20 @@ def main(
                 break
             if user_input == "/cost":
                 console.print(
-                    f"[yellow]Tokens: {router.total_tokens} | Cost: ${router.total_cost_usd:.5f} / ${router.budget_cap_usd:.2f}[/yellow]"
+                    f"[yellow]Tokens: {router.total_tokens} | "
+                    f"Cost: ${router.total_cost_usd:.5f} / ${router.budget_cap_usd:.2f}[/yellow]"
                 )
+                continue
+            if user_input.startswith("/mode"):
+                parts = user_input.split()
+                if len(parts) == 2 and parts[1] in [m.value for m in PermissionMode]:
+                    permission_engine.mode = PermissionMode(parts[1])
+                    console.print(f"[green]Permission mode switched to: {permission_engine.mode.value}[/green]")
+                else:
+                    console.print(
+                        f"[yellow]Current mode: {permission_engine.mode.value} | "
+                        f"Options: ask, accept-edits, plan, bypass[/yellow]"
+                    )
                 continue
 
             reply = agent.run_turn(user_input)
