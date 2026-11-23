@@ -50,3 +50,16 @@ class ModelRouter:
                     time.sleep(sleep_time)
 
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
+
+
+
+      #  ඒ කියන්නේ FORGE එකට AI Models කිහිපයක් connect කරලා, එක Model එකක් fail වුණොත් වෙනත් Model එකකට මාරු වෙන්නත්, API වියදම පාලනය කරන්නත් පුළුවන් කොටසක්.
+#මේ code එකෙන් කරන ප්‍රධාන වැඩ 4ක්
+#1. Multiple AI Models: Groq, Gemini වගේ AI models කිහිපයක් භාවිතා කරන්න පුළුවන්.
+
+#2. Failover: එක AI provider කෙනෙක් වැඩ නොකළොත් ඊළඟ provider වෙත මාරු වෙනවා.
+
+#3. Retry: API request එක fail වුණොත් නැවත උත්සාහ කරනවා. එක් model එකකට උපරිම 3 වතාවක්.
+
+#4. Cost & Token Tracking: AI එක භාවිතා කරන tokens සහ වියදම ගණනය කරනවා. Budget එක $0.60 ලෙස සීමා කරලා තියෙනවා.
+

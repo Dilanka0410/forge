@@ -1,0 +1,71 @@
+import json
+from typing import Callable
+from forge.tools.file_tools import read_file, write_file, edit_file
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "description": "Read a file with line numbers. Always call this before Edit or Write.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to read"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Write",
+            "description": "Create a new file or overwrite an existing file (must Read first if it exists).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Edit",
+            "description": "Replace an exact unique string in a file (must Read first).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+]
+
+TOOL_MAP: dict[str, Callable] = {
+    "Read": read_file,
+    "Write": write_file,
+    "Edit": edit_file,
+}
+
+
+def execute_tool(name: str, arguments_json: str) -> str:
+    func = TOOL_MAP.get(name)
+    if not func:
+        return json.dumps({"error": f"Unknown tool: {name}"})
+    try:
+        args = json.loads(arguments_json) if arguments_json else {}
+        result = func(**args)
+        return json.dumps(result)
+    except Exception as e:
+        return json.dumps({"error": f"Tool execution failed: {e}"})
