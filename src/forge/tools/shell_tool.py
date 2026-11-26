@@ -1,4 +1,4 @@
-import os
+﻿import os
 import re
 import subprocess
 import threading
@@ -59,7 +59,7 @@ class ShellSession:
                 env=self.env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                encoding="utf-8", errors="replace",
             )
             with self._lock:
                 self.bg_jobs[job_id] = proc
@@ -74,7 +74,7 @@ class ShellSession:
                 env=self.env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                encoding="utf-8", errors="replace",
             )
             deadline = time.monotonic() + max(1, timeout)
             while proc.poll() is None:

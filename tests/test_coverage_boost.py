@@ -1,4 +1,4 @@
-import json
+﻿import json
 import subprocess
 from types import SimpleNamespace
 from typer.testing import CliRunner
@@ -288,9 +288,7 @@ def test_registry_mcp_call_and_fallback_rewind(tmp_path, monkeypatch):
     assert restored_msgs is None
     assert not demo.exists()
 
-    esc = EscInterruptMonitor()
-    esc.interrupted.set()
-    monkeypatch.setattr("forge.orchestrator.loop.EscInterruptMonitor", lambda: esc)
+    monkeypatch.setattr(EscInterruptMonitor, "start", lambda self: self.interrupted.set())
     router = ModelRouter(models=["mock/m"])
     loop = AgentLoop(router=router, max_turns=1)
     assert "Interrupted" in loop.run_turn("test")

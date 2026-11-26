@@ -1,4 +1,4 @@
-import re
+﻿import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -51,7 +51,7 @@ def grep_search(pattern: str, path: str = ".", file_glob: str = "*", root: Path 
             "--glob", file_glob, pattern, str(base),
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if proc.returncode in (0, 1):
                 lines = [redact_secrets(ln) for ln in proc.stdout.splitlines() if ln.strip()]
                 return {
