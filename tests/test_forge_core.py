@@ -189,3 +189,50 @@ def test_context_truncation_memory_and_turn_rewind(ws):
     save_session(msgs_turn1, 0.012, 450)
     loaded = load_last_session()
     assert loaded["total_tokens"] == 450
+
+def test_mutation_killers_permissions_and_verify(ws, monkeypatch):
+    import subprocess
+    from forge.orchestrator.verify import run_self_verification, git_safe_commit
+
+    monkeypatch.setattr("forge.orchestrator.verify.WORKSPACE_ROOT", ws)
+    monkeypatch.setattr("shutil.which", lambda _: None)
+
+    # 1. Kill file_tools.py edit_file mutants (missing & duplicate old_string)
+    write_file("dup.py", "x = 1\nx = 1\n")
+    read_file("dup.py")
+    assert "not found" in edit_file("dup.py", "z = 99", "z = 100")["error"]
+    assert "unique" in edit_file("dup.py", "x = 1", "x = 2")["error"]
+
+    # 2. Kill permissions.py mode & prompt mutants
+    plan_eng = PermissionEngine(mode=PermissionMode.PLAN)
+    assert plan_eng.check("Write", {"path": "a.py"})[0] is False
+    assert plan_eng.check("Read", {"path": "a.py"})[0] is True
+
+    edit_eng = PermissionEngine(mode=PermissionMode.ACCEPT_EDITS)
+    assert edit_eng.check("Edit", {"path": "a.py"})[0] is True
+
+    ask_eng = PermissionEngine(mode=PermissionMode.ASK)
+    monkeypatch.setattr("builtins.input", lambda *args: "y")
+    assert ask_eng.check("Write", {"path": "a.py"})[0] is True
+    monkeypatch.setattr("builtins.input", lambda *args: "n")
+    assert ask_eng.check("Write", {"path": "b.py"})[0] is False
+
+    # 3. Kill verify.py returncode mutants (passing vs failing test + git commit vs empty commit)
+    (ws / "pyproject.toml").write_text("[project]\nname='mtest'\n", encoding="utf-8")
+    (ws / "test_ok.py").write_text("def test_pass():\n    assert 1 == 1\n", encoding="utf-8")
+    pass_rep = run_self_verification()
+    assert pass_rep["all_passed"] is True
+    assert pass_rep["status"] == "green"
+
+    (ws / "test_ok.py").write_text("def test_fail():\n    assert 1 == 2\n", encoding="utf-8")
+    fail_rep = run_self_verification()
+    assert fail_rep["all_passed"] is False
+    assert fail_rep["status"] == "failed"
+
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@forge.local"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=ws, check=True)
+    c1 = git_safe_commit("feat: add test")
+    assert c1["status"] == "committed"
+    c2 = git_safe_commit("feat: empty")
+    assert c2["status"] != "committed"
