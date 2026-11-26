@@ -1,4 +1,6 @@
 import json
+import os
+import uuid
 from pathlib import Path
 
 MEMORY_FILE = Path(".forge/memory.json")
@@ -14,16 +16,18 @@ def _load_store() -> dict[str, str]:
 
 
 def remember_fact(key: str, value: str) -> dict:
-    """Project එකට අදාළ වැදගත් කරුණක් sessions අතර මතක තියාගන්න save කරනවා."""
+    """Persist a cross-session project fact atomically."""
     store = _load_store()
     store[key.strip()] = value.strip()
     MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    MEMORY_FILE.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    tmp = MEMORY_FILE.with_name(f".{MEMORY_FILE.name}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    os.replace(tmp, MEMORY_FILE)
     return {"status": "saved", "key": key, "total_memories": len(store)}
 
 
 def recall_facts(query: str = "") -> dict:
-    """Save කරපු project memories ආයේ ලබාගන්නවා."""
+    """Retrieve persisted cross-session project memories."""
     store = _load_store()
     if not query.strip():
         return {"memories": store}

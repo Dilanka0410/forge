@@ -1,68 +1,334 @@
+import json
+import os
+import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from forge.orchestrator.router import ModelRouter
-from forge.tools.registry import TOOL_SCHEMAS, execute_tool
-from forge.context.loader import load_forge_context, expand_at_mentions, compact_messages
+from typing import Callable
+from pydantic import BaseModel
+from crewai.flow.flow import Flow, start, listen, router as flow_router
+
+from forge.orchestrator.router import ModelRouter, BudgetExceededError
+from forge.orchestrator.verify import run_self_verification
+from forge.tools.registry import get_all_tool_schemas, execute_tool
+from forge.context.loader import (
+    load_forge_context,
+    expand_at_mentions,
+    compact_messages,
+    should_auto_compact,
+    count_exact_tokens,
+)
+from forge.context.skills import format_skills_index_prompt
 from forge.state.session import save_session
+from forge.state.checkpoints import record_turn_checkpoint
+from forge.state.telemetry import (
+    TELEMETRY_FILE,
+    trace_span,
+    emit_telemetry,
+    append_transcript,
+)
+from forge.policy.hooks import run_hooks
+
+MUTATING_TOOLS = {"Write", "Edit", "MultiEdit", "ParallelWorktreeEdit"}
+
+
+def emit_span(span_type: str, data: dict) -> None:
+    """FR-17: Emit OpenTelemetry-compatible JSONL span event."""
+    emit_telemetry(span_type, data, telemetry_file=TELEMETRY_FILE)
+
+
+class EscInterruptMonitor:
+    """FR-01: Non-blocking Esc key monitor to safely interrupt mid-stream or mid-tool."""
+
+    def __init__(self):
+        self.interrupted = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def trigger(self) -> None:
+        self.interrupted.set()
+
+    def start(self) -> None:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    if msvcrt.kbhit():
+                        ch = msvcrt.getch()
+                        if ch == b"\x1b":  # Esc key
+                            self.interrupted.set()
+                            break
+                else:
+                    import select
+                    rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
+                    if rlist:
+                        ch = sys.stdin.read(1)
+                        if ch == "\x1b":
+                            self.interrupted.set()
+                            break
+            except Exception:
+                break
+            time.sleep(0.08)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+class TurnFlowState(BaseModel):
+    step: int = 0
+    done: bool = False
+    final_reply: str = ""
+
+
+class AgentTurnFlow(Flow[TurnFlowState]):
+    """CrewAI Flow state-machine orchestrating each agent turn (Section 06 Backbone)."""
+
+    def __init__(self, agent_loop: "AgentLoop", esc_monitor: EscInterruptMonitor):
+        super().__init__()
+        self.agent = agent_loop
+        self.esc = esc_monitor
+
+    @start()
+    def begin_turn(self):
+        self.state.step = 0
+        self.state.done = False
+
+    @flow_router(begin_turn)
+    def route_next(self):
+        if self.state.done:
+            return "finish"
+        if self.esc.interrupted.is_set():
+            self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+            return "finish"
+        if self.state.step >= self.agent.max_turns:
+            self.state.final_reply = "[Max turns limit reached]"
+            return "finish"
+        if count_exact_tokens(self.agent.messages) >= self.agent.max_tokens_per_turn:
+            self.state.final_reply = "[Token limit reached for this turn]"
+            return "finish"
+        return "reason_and_act"
+
+    @listen("reason_and_act")
+    def execute_step(self):
+        self.state.step += 1
+        t0 = time.perf_counter()
+
+        # Mid-turn auto-compaction check (FR-08)
+        if should_auto_compact(self.agent.messages):
+            self.agent.messages = compact_messages(self.agent.messages, self.agent.router)
+            self.agent._emit_event("compaction", {"message_count": len(self.agent.messages)})
+            append_transcript("compaction", {"message_count": len(self.agent.messages)})
+
+        import inspect
+        schemas = get_all_tool_schemas()
+        with trace_span("forge.llm_turn", {"turn": self.agent.turn_count, "step": self.state.step}):
+            try:
+                chat_params = inspect.signature(self.agent.router.chat).parameters
+                chat_kwargs: dict = {"tools": schemas}
+                if "on_token" in chat_params:
+                    chat_kwargs["on_token"] = lambda tok: self.agent._emit_event("assistant_delta", {"delta": tok})
+                if "cancel_event" in chat_params:
+                    chat_kwargs["cancel_event"] = self.esc.interrupted
+                response = self.agent.router.chat(self.agent.messages, **chat_kwargs)
+            except InterruptedError:
+                self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+                self.state.done = True
+                return
+
+        msg = response.choices[0].message
+        emit_span("llm_turn", {"step": self.state.step, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)})
+
+        if self.esc.interrupted.is_set():
+            self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+            self.state.done = True
+            return
+
+        if getattr(msg, "tool_calls", None):
+            self.agent.messages.append(msg.model_dump())
+            self.agent._persist_mid_turn()
+
+            for tc in msg.tool_calls:
+                self.agent._emit_event("tool_call", {"tool": tc.function.name, "arguments": tc.function.arguments})
+                if not self.agent.stream_json and self.agent.on_event is None:
+                    print(f"  [Tool Call] {tc.function.name}({tc.function.arguments})")
+
+            with ThreadPoolExecutor() as pool:
+                futures = [
+                    (tc, pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted))
+                    for tc in msg.tool_calls
+                ]
+                for tc, future in futures:
+                    with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
+                        result = future.result()
+
+                    if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
+                        self.agent.needs_verification = True
+                    elif tc.function.name == "VerifyProject":
+                        self.agent.needs_verification = False
+
+                    emit_span("tool_call", {"tool": tc.function.name, "call_id": tc.id})
+                    append_transcript("tool_call", {"tool": tc.function.name, "arguments": tc.function.arguments, "result_preview": result[:400]})
+                    self.agent._emit_event("tool_result", {"tool": tc.function.name, "result_preview": result[:400]})
+                    self.agent.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result,
+                        }
+                    )
+
+            # Crash-safe atomic persistence after every tool batch (FR-10)
+            self.agent._persist_mid_turn()
+            return
+
+        content = msg.content or ""
+
+        # FR-13: If code was modified and VerifyProject hasn't run since, auto-verify and attach evidence
+        if self.agent.auto_verify and self.agent.needs_verification:
+            ver = run_self_verification()
+            self.agent.needs_verification = False
+            self.agent._emit_event("verification", ver)
+            append_transcript("verification", ver)
+            if not ver.get("all_passed", True) and self.state.step < self.agent.max_turns:
+                self.agent.messages.append({"role": "assistant", "content": content})
+                self.agent.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Auto-Verification Failed — Fix errors before finishing]\n"
+                            f"{json.dumps(ver, indent=2)}"
+                        ),
+                    }
+                )
+                self.agent._persist_mid_turn()
+                return
+            evidence_block = (
+                f"\n\n### Verification Evidence ({ver.get('status')})\n"
+                + "\n".join(
+                    f"- `{r['command']}` (exit {r['exit_code']}): `{r['output'][:300]}`"
+                    for r in ver.get("results", [])
+                )
+            )
+            if ver.get("diff_stat"):
+                evidence_block += f"\n- Diff summary: `{ver['diff_stat']}`"
+            content = content + evidence_block
+
+        self.agent.messages.append({"role": "assistant", "content": content})
+        self.agent._persist_mid_turn()
+        append_transcript("assistant_message", {"content": content[:2000]})
+        self.state.final_reply = content
+        self.state.done = True
+
+    @flow_router(execute_step)
+    def loop_or_exit(self):
+        return self.route_next()
+
+    @listen("finish")
+    def complete_turn(self):
+        return self.state.final_reply
 
 
 class AgentLoop:
-    def __init__(self, router: ModelRouter, max_turns: int = 15):
+    def __init__(
+        self,
+        router: ModelRouter,
+        max_turns: int = 20,
+        max_tokens_per_turn: int = 110000,
+        stream_json: bool = False,
+        auto_verify: bool = True,
+        on_event: Callable[[str, dict], None] | None = None,
+    ):
         self.router = router
         self.max_turns = max_turns
+        self.max_tokens_per_turn = max_tokens_per_turn
+        self.stream_json = stream_json
+        self.auto_verify = auto_verify
+        self.on_event = on_event
+        self.turn_count = 0
+        self.needs_verification = False
+        self.active_esc: EscInterruptMonitor | None = None
 
         project_context = load_forge_context()
+        skills_index = format_skills_index_prompt()
+        # Static system prompt placed first to maximize provider prompt caching (>= 60% hit rate)
         base_prompt = (
-            "You are FORGE, an expert AI software engineering agent. "
-            "Use the provided tools to read, search, and edit files accurately. "
-            "Always Read a file before calling Edit or Write."
+            "You are FORGE, an autonomous software engineering CLI agent. "
+            "Explore repositories accurately using Glob, Grep, CodeSearch, and Read. "
+            "Always Read a file before calling Edit, MultiEdit, or Write. "
+            "After making code changes, call VerifyProject to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"
+        if skills_index:
+            base_prompt += f"\n\n{skills_index}"
 
         self.messages: list[dict] = [{"role": "system", "content": base_prompt}]
 
+    def _emit_event(self, event_type: str, payload: dict) -> None:
+        if self.on_event is not None:
+            try:
+                self.on_event(event_type, payload)
+            except Exception:
+                pass
+        if self.stream_json:
+            print(json.dumps({"type": event_type, **payload}, default=str), flush=True)
+
+    def _persist_mid_turn(self) -> None:
+        try:
+            from forge.tools.registry import permission_engine
+            mode_val = permission_engine.mode.value
+        except Exception:
+            mode_val = None
+        save_session(
+            self.messages,
+            self.router.total_cost_usd,
+            self.router.total_tokens,
+            turn_count=self.turn_count,
+            permission_mode=mode_val,
+        )
+
+    def cancel_active_turn(self) -> None:
+        if self.active_esc is not None:
+            self.active_esc.trigger()
+
     def run_turn(self, user_input: str) -> str:
+        self.turn_count += 1
+        hook_ok, hook_msg = run_hooks("UserPromptSubmit", {"prompt": user_input})
+        if not hook_ok:
+            return f"[Blocked by UserPromptSubmit hook]: {hook_msg}"
+
+        record_turn_checkpoint(self.turn_count, self.messages)
         enriched_input = expand_at_mentions(user_input)
         self.messages.append({"role": "user", "content": enriched_input})
+        append_transcript("user_prompt", {"turn": self.turn_count, "prompt": user_input})
+        self._persist_mid_turn()
 
-        # Context එක ගොඩක් දිග වැඩි නම් auto-compact කරනවා (FR-06)
-        if sum(len(str(m)) for m in self.messages) > 30000:
+        if should_auto_compact(self.messages):
             self.messages = compact_messages(self.messages, self.router)
+            self._emit_event("compaction", {"message_count": len(self.messages)})
 
-        for _ in range(self.max_turns):
-            try:
-                response = self.router.chat(self.messages, tools=TOOL_SCHEMAS)
-                msg = response.choices[0].message
+        esc = EscInterruptMonitor()
+        self.active_esc = esc
+        esc.start()
+        try:
+            with trace_span("forge.agent_turn", {"turn": self.turn_count}):
+                flow = AgentTurnFlow(agent_loop=self, esc_monitor=esc)
+                reply = str(flow.kickoff() or flow.state.final_reply)
+        except BudgetExceededError:
+            raise
+        except KeyboardInterrupt:
+            esc.trigger()
+            reply = "[Interrupted by user]"
+        finally:
+            esc.stop()
+            self.active_esc = None
+            self._persist_mid_turn()
+            run_hooks("Stop", {"turn": self.turn_count, "cost_usd": self.router.total_cost_usd})
 
-                if getattr(msg, "tool_calls", None):
-                    self.messages.append(msg.model_dump())
-                    for tc in msg.tool_calls:
-                        print(f"  [Tool Call] {tc.function.name}({tc.function.arguments})")
-
-                    with ThreadPoolExecutor() as pool:
-                        futures = [
-                            (tc, pool.submit(execute_tool, tc.function.name, tc.function.arguments))
-                            for tc in msg.tool_calls
-                        ]
-                        for tc, future in futures:
-                            result = future.result()
-                            self.messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "content": result,
-                                }
-                            )
-                    continue
-
-                content = msg.content or ""
-                self.messages.append({"role": "assistant", "content": content})
-                save_session(self.messages, self.router.total_cost_usd, self.router.total_tokens)
-                return content
-
-            except KeyboardInterrupt:
-                save_session(self.messages, self.router.total_cost_usd, self.router.total_tokens)
-                return "[Interrupted by user]"
-
-        save_session(self.messages, self.router.total_cost_usd, self.router.total_tokens)
-        return "[Max turns limit reached]"
+        return reply

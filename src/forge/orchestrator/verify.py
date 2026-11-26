@@ -1,0 +1,145 @@
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from forge.sandbox.guard import WORKSPACE_ROOT, redact_secrets
+
+
+def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, str]]:
+    """FR-13: Auto-detect project build, lint, type-check, and test commands."""
+    commands: list[dict[str, str]] = []
+    py = f'"{sys.executable}"'
+
+    if (root / "pyproject.toml").exists() or (root / "pytest.ini").exists() or (root / "tests").is_dir():
+        if shutil.which("ruff"):
+            commands.append({"stage": "lint", "command": "ruff check ."})
+        if shutil.which("mypy"):
+            commands.append({"stage": "typecheck", "command": "mypy src"})
+        commands.append({"stage": "test", "command": f"{py} -m pytest -q"})
+
+    if (root / "package.json").exists():
+        try:
+            pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
+            scripts = pkg.get("scripts", {})
+            if "lint" in scripts:
+                commands.append({"stage": "lint", "command": "npm run lint"})
+            if "typecheck" in scripts:
+                commands.append({"stage": "typecheck", "command": "npm run typecheck"})
+            if "build" in scripts:
+                commands.append({"stage": "build", "command": "npm run build"})
+            if "test" in scripts:
+                commands.append({"stage": "test", "command": "npm test"})
+        except Exception:
+            pass
+
+    if (root / "go.mod").exists():
+        commands.append({"stage": "build", "command": "go build ./..."})
+        commands.append({"stage": "test", "command": "go test ./..."})
+
+    if (root / "Cargo.toml").exists():
+        commands.append({"stage": "build", "command": "cargo check"})
+        commands.append({"stage": "test", "command": "cargo test"})
+
+    return commands
+
+
+def run_self_verification() -> dict:
+    """FR-13: Execute build/lint/typecheck/test commands and collect git diff evidence."""
+    cmds = detect_verification_commands(WORKSPACE_ROOT)
+    if not cmds:
+        return {"status": "no_checks_detected", "all_passed": True, "results": [], "diff_stat": ""}
+
+    results = []
+    all_passed = True
+
+    for item in cmds:
+        try:
+            proc = subprocess.run(
+                item["command"],
+                shell=True,
+                cwd=str(WORKSPACE_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            passed = proc.returncode == 0
+            exit_code = proc.returncode
+            raw_out = (proc.stdout + "\n" + proc.stderr).strip()
+        except Exception as e:
+            passed = False
+            exit_code = 1
+            raw_out = str(e)
+
+        if not passed:
+            all_passed = False
+
+        results.append(
+            {
+                "stage": item["stage"],
+                "command": item["command"],
+                "exit_code": exit_code,
+                "passed": passed,
+                "output": redact_secrets(raw_out[-3000:]),
+            }
+        )
+
+    diff_proc = subprocess.run(
+        ["git", "diff", "--stat"],
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    diff_stat = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
+
+    return {
+        "status": "green" if all_passed else "failed",
+        "all_passed": all_passed,
+        "results": results,
+        "diff_stat": diff_stat,
+    }
+
+
+def git_safe_commit(commit_message: str, branch_name: str | None = None) -> dict:
+    """FR-14: Create branch and commit changes safely (force-push is strictly forbidden)."""
+    lower_msg = commit_message.lower()
+    lower_branch = (branch_name or "").lower()
+    if "--force" in lower_msg or "--force" in lower_branch or lower_branch == "-f" or " -f" in lower_branch:
+        return {"error": "Policy Blocked: Force operations are forbidden."}
+
+    if branch_name:
+        subprocess.run(["git", "checkout", "-B", branch_name], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True)
+
+    subprocess.run(["git", "add", "-A"], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True)
+    proc = subprocess.run(
+        ["git", "commit", "-m", commit_message],
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return {"status": "nothing_to_commit_or_error", "details": (proc.stdout + "\n" + proc.stderr).strip()}
+
+    return {"status": "committed", "branch": branch_name or "current", "output": proc.stdout.strip()}
+
+
+def git_draft_pr(title: str, body: str, base: str = "main") -> dict:
+    """FR-14: Draft a Pull Request via GitHub CLI without ever force-pushing."""
+    for text in (title, body, base):
+        if "--force" in text or " -f" in text:
+            return {"error": "Policy Blocked: Force flags are forbidden in PR operations."}
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return {"status": "gh_not_installed", "draft_title": title, "draft_body": body, "base": base}
+
+    proc = subprocess.run(
+        [gh_bin, "pr", "create", "--draft", "--base", base, "--title", title, "--body", body],
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return {"status": "pr_failed", "details": redact_secrets((proc.stdout + "\n" + proc.stderr).strip())}
+    return {"status": "draft_pr_created", "url": proc.stdout.strip()}

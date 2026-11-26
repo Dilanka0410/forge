@@ -1,25 +1,36 @@
 import json
 import os
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 SESSION_FILE = Path(".forge/last_session.json")
 
 
-def save_session(messages: list[dict], total_cost_usd: float, total_tokens: int) -> None:
-    """Session state එක atomic විදිහට disk එකට save කරනවා."""
+def save_session(
+    messages: list[dict],
+    total_cost_usd: float,
+    total_tokens: int,
+    turn_count: int = 0,
+    permission_mode: str | None = None,
+) -> None:
+    """Atomically persist session state to disk (crash-safe against kill -9)."""
     SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = SESSION_FILE.with_suffix(".tmp")
+    tmp_file = SESSION_FILE.with_name(f".{SESSION_FILE.name}.{uuid.uuid4().hex[:6]}.tmp")
     payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "turn_count": turn_count,
+        "permission_mode": permission_mode,
         "messages": messages,
         "total_cost_usd": total_cost_usd,
         "total_tokens": total_tokens,
     }
-    tmp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_file.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     os.replace(tmp_file, SESSION_FILE)
 
 
 def load_last_session() -> dict | None:
-    """අන්තිමට save වුණු session එක load කරනවා (--resume සඳහා)."""
+    """Load the most recently saved session state for --resume."""
     if not SESSION_FILE.is_file():
         return None
     try:

@@ -1,17 +1,28 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import json
+import sys
+from pathlib import Path
 import typer
 from rich.console import Console
 from forge.orchestrator.router import ModelRouter, BudgetExceededError
 from forge.orchestrator.loop import AgentLoop
+from forge.orchestrator.verify import run_self_verification
 from forge.policy.permissions import PermissionMode
+from forge.policy.hooks import run_hooks
 from forge.tools.registry import permission_engine
-from forge.context.loader import compact_messages
+from forge.tools.mcp_bridge import start_forge_mcp_server, load_mcp_config
+from forge.context.loader import compact_messages, append_remember_rule
+from forge.context.skills import load_skill, list_skill_frontmatters
 from forge.state.session import load_last_session
 from forge.state.checkpoints import rewind_last
+from forge.state.telemetry import replay_transcript
+from forge.interface.tui import StreamingTUI
+from forge.interface.jsonrpc import JsonRpcServer
+from forge.interface.dashboard import start_dashboard
 
-app = typer.Typer(help="FORGE - Agentic AI Coding CLI")
+app = typer.Typer(help="FORGE - Autonomous Multi-Agent Software Engineering CLI")
 console = Console()
 
 DEFAULT_MODELS = [
@@ -20,12 +31,29 @@ DEFAULT_MODELS = [
 ]
 
 
+def load_custom_slash_command(raw_input: str) -> str | None:
+    """FR-16: Load .forge/commands/*.md (project or user) and substitute $ARGUMENTS."""
+    parts = raw_input[1:].split(" ", 1)
+    cmd_name = parts[0].strip()
+    args = parts[1].strip() if len(parts) > 1 else ""
+    for base in (Path(".forge/commands"), Path.home() / ".forge" / "commands"):
+        cmd_file = base / f"{cmd_name}.md"
+        if cmd_file.is_file():
+            template = cmd_file.read_text(encoding="utf-8")
+            rendered = template.replace("$ARGUMENTS", args)
+            for idx, arg in enumerate(args.split(), start=1):
+                rendered = rendered.replace(f"${idx}", arg)
+            return rendered
+    return None
+
+
 def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> bool:
-    """Slash commands (/cost, /compact, /rewind, /mode) handle කරනවා."""
     if cmd == "/cost":
+        hit_pct = round(router.cache_tracker.cache_hit_rate * 100, 1)
         console.print(
             f"[yellow]Tokens: {router.total_tokens} | "
-            f"Cost: ${router.total_cost_usd:.5f} / ${router.budget_cap_usd:.2f}[/yellow]"
+            f"Cost: ${router.total_cost_usd:.5f} / ${router.budget_cap_usd:.2f} | "
+            f"Prompt Cache Hit: {hit_pct}%[/yellow]"
         )
         return True
 
@@ -34,15 +62,56 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
         console.print(f"[green]Session compacted to {len(agent.messages)} messages.[/green]")
         return True
 
-    if cmd == "/rewind":
-        console.print(f"[green]{rewind_last()}[/green]")
+    if cmd.startswith("/rewind"):
+        parts = cmd.split()
+        target_turn = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
+        msg, restored_msgs = rewind_last(target_turn=target_turn)
+        if restored_msgs is not None:
+            agent.messages = restored_msgs
+        console.print(f"[green]{msg}[/green]")
+        return True
+
+    if cmd.startswith("/remember"):
+        rule = cmd[len("/remember"):].strip()
+        if not rule:
+            console.print("[yellow]Usage: /remember <rule or project convention>[/yellow]")
+        else:
+            console.print(f"[green]{append_remember_rule(rule)}[/green]")
+        return True
+
+    if cmd == "/verify":
+        report = run_self_verification()
+        console.print_json(json.dumps(report))
+        return True
+
+    if cmd == "/mcp":
+        servers = load_mcp_config()
+        console.print(f"[cyan]Configured MCP Servers: {list(servers.keys()) or 'None'}[/cyan]")
+        return True
+
+    if cmd == "/plan":
+        permission_engine.set_mode(PermissionMode.PLAN)
+        console.print("[green]Entered Plan Mode (read-only exploration until plan approval).[/green]")
+        return True
+
+    if cmd.startswith("/skill"):
+        parts = cmd.split(maxsplit=1)
+        if len(parts) == 1:
+            skills = list_skill_frontmatters()
+            console.print(f"[cyan]Available Skills: {[s['name'] for s in skills] or 'None'}[/cyan]")
+        else:
+            res = load_skill(parts[1])
+            console.print_json(json.dumps(res))
         return True
 
     if cmd.startswith("/mode"):
         parts = cmd.split()
         if len(parts) == 2 and parts[1] in [m.value for m in PermissionMode]:
-            permission_engine.mode = PermissionMode(parts[1])
-            console.print(f"[green]Permission mode switched to: {permission_engine.mode.value}[/green]")
+            try:
+                permission_engine.set_mode(PermissionMode(parts[1]))
+                console.print(f"[green]Permission mode switched to: {permission_engine.mode.value}[/green]")
+            except PermissionError as e:
+                console.print(f"[red]{e}[/red]")
         else:
             console.print(
                 f"[yellow]Current mode: {permission_engine.mode.value} | "
@@ -57,10 +126,33 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
 def main(
     prompt: str | None = typer.Argument(None, help="Goal in natural language"),
     headless: bool = typer.Option(False, "-p", "--print", help="Run in headless/CI mode"),
+    output_format: str = typer.Option("text", "--output-format", help="Output format: text | stream-json"),
     resume: bool = typer.Option(False, "--resume", help="Resume last saved session"),
+    mcp_server: bool = typer.Option(False, "--mcp-server", help="Start FORGE as an MCP stdio server"),
+    jsonrpc: bool = typer.Option(False, "--jsonrpc", help="Start FORGE as a JSON-RPC 2.0 IDE server over stdio"),
+    dashboard: bool = typer.Option(False, "--dashboard", help="Launch live local observability web dashboard"),
+    dashboard_port: int = typer.Option(8765, "--dashboard-port", help="Port for local observability dashboard"),
+    replay: Path | None = typer.Option(None, "--replay", help="Replay a recorded JSONL transcript"),
 ):
+    if mcp_server:
+        start_forge_mcp_server()
+        return
+
+    if dashboard:
+        console.print(f"[green]Starting FORGE Observability Dashboard at http://127.0.0.1:{dashboard_port}[/green]")
+        start_dashboard(port=dashboard_port)
+        return
+
+    if replay is not None:
+        events = replay_transcript(replay)
+        console.print_json(json.dumps({"count": len(events), "events": events}))
+        return
+
+    run_hooks("SessionStart", {"headless": headless, "resume": resume, "jsonrpc": jsonrpc})
+    stream_json = output_format.lower() == "stream-json"
+
     router = ModelRouter(models=DEFAULT_MODELS, budget_cap_usd=0.60)
-    agent = AgentLoop(router=router)
+    agent = AgentLoop(router=router, stream_json=stream_json)
 
     if resume:
         saved = load_last_session()
@@ -68,35 +160,93 @@ def main(
             agent.messages = saved["messages"]
             router.total_cost_usd = saved.get("total_cost_usd", 0.0)
             router.total_tokens = saved.get("total_tokens", 0)
-            console.print(
-                f"[green]Resumed previous session ({len(agent.messages)} messages, "
-                f"${router.total_cost_usd:.5f} spent).[/green]"
-            )
-        else:
+            agent.turn_count = saved.get("turn_count", 0)
+            saved_mode = saved.get("permission_mode")
+            if saved_mode in [m.value for m in PermissionMode]:
+                try:
+                    permission_engine.set_mode(PermissionMode(saved_mode))
+                except PermissionError:
+                    pass
+            if not stream_json and not jsonrpc:
+                console.print(
+                    f"[green]Resumed previous session ({len(agent.messages)} messages, "
+                    f"${router.total_cost_usd:.5f} spent).[/green]"
+                )
+        elif not stream_json and not jsonrpc:
             console.print("[yellow]No previous session found. Starting fresh.[/yellow]")
 
+    if jsonrpc:
+        permission_engine.headless = True
+        JsonRpcServer(router=router, agent=agent).serve()
+        return
+
+    # FR-14: Headless / CI mode with structured exit codes (0=ok, 1=error, 2=usage, 3=budget, 4=security)
     if headless:
         if not prompt:
             console.print("[red]Error: -p mode requires a prompt.[/red]")
             raise typer.Exit(code=2)
-        permission_engine.mode = PermissionMode.BYPASS
-        reply = agent.run_turn(prompt)
-        console.print(reply)
-        return
+        permission_engine.headless = True
+        try:
+            permission_engine.set_mode(PermissionMode.BYPASS)
+        except PermissionError:
+            permission_engine.set_mode(PermissionMode.ACCEPT_EDITS)
 
-    # CLI argument එකක් විදිහට කෙලින්ම slash command එකක් දුන්නොත් (උදා: uv run forge /rewind)
+        try:
+            if stream_json:
+                print(json.dumps({"type": "start", "prompt": prompt}), flush=True)
+            reply = agent.run_turn(prompt)
+            if stream_json:
+                print(
+                    json.dumps(
+                        {
+                            "type": "result",
+                            "status": "success",
+                            "cost_usd": round(router.total_cost_usd, 6),
+                            "tokens": router.total_tokens,
+                            "output": reply,
+                        }
+                    ),
+                    flush=True,
+                )
+            else:
+                console.print(reply)
+            raise typer.Exit(code=0)
+        except BudgetExceededError as e:
+            if stream_json:
+                print(json.dumps({"type": "error", "code": 3, "message": str(e)}), flush=True)
+            raise typer.Exit(code=3)
+        except PermissionError as e:
+            if stream_json:
+                print(json.dumps({"type": "error", "code": 4, "message": str(e)}), flush=True)
+            raise typer.Exit(code=4)
+        except typer.Exit:
+            raise
+        except Exception as e:
+            if stream_json:
+                print(json.dumps({"type": "error", "code": 1, "message": str(e)}), flush=True)
+            raise typer.Exit(code=1)
+
     if prompt and prompt.strip().startswith("/"):
         if handle_slash_command(prompt.strip(), router, agent):
             return
 
+    tui = StreamingTUI(console=console, refresh_hz=30) if (sys.stdout.isatty() and not stream_json) else None
+    if tui is not None:
+        agent.on_event = tui.on_event
+
     console.print(
         "[bold green]FORGE Interactive Mode[/bold green] "
-        "(Commands: '/mode', '/cost', '/compact', '/rewind', 'exit')"
+        "(Commands: '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
     )
+
+    def _exec_turn(p_text: str) -> str:
+        if tui is not None:
+            return tui.run_with_live(lambda: agent.run_turn(p_text))
+        return agent.run_turn(p_text)
 
     if prompt:
         console.print(f"\n[bold cyan]You:[/bold cyan] {prompt}")
-        console.print(f"[bold green]FORGE:[/bold green] {agent.run_turn(prompt)}")
+        console.print(f"[bold green]FORGE:[/bold green] {_exec_turn(prompt)}")
 
     while True:
         try:
@@ -105,10 +255,14 @@ def main(
                 continue
             if user_input.lower() in ("exit", "quit"):
                 break
-            if handle_slash_command(user_input, router, agent):
-                continue
+            if user_input.startswith("/"):
+                if handle_slash_command(user_input, router, agent):
+                    continue
+                custom_prompt = load_custom_slash_command(user_input)
+                if custom_prompt:
+                    user_input = custom_prompt
 
-            reply = agent.run_turn(user_input)
+            reply = _exec_turn(user_input)
             console.print(f"\n[bold green]FORGE:[/bold green] {reply}")
         except BudgetExceededError as e:
             console.print(f"[red]{e}[/red]")

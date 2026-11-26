@@ -16,7 +16,20 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-
 *.egg-info/
+
+# FORGE runtime artifacts (keep .forge/agents, .forge/commands, .forge/skills tracked)
 .forge/last_session.json
-.forge/
+.forge/last_session.tmp
+.forge/checkpoints.json
+.forge/turn_snapshots.json
+.forge/telemetry.jsonl
+.forge/otel_spans.jsonl
+.forge/transcript.jsonl
+.forge/symbol_index.json
+.forge/memory.json
+.forge/todos.json
+.forge/current_plan.md
+.forge/outputs/
+.forge/worktrees/
+.forge/.appdata/

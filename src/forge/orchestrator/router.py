@@ -1,50 +1,127 @@
-import time
+import json
 import random
-import litellm
-
-# LiteLLM එකේ default noisy banner එක නවත්තනවා
-litellm.suppress_debug_info = True
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+from forge.sandbox.guard import redact_structure
+from forge.context.loader import PromptCacheTracker, count_exact_tokens
 
 
 class BudgetExceededError(Exception):
     pass
 
 
+def _is_retryable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    status = getattr(exc, "status_code", None)
+    if status in (429, 500, 502, 503, 504):
+        return True
+    return any(tok in msg for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "temporarily"))
+
+
 class ModelRouter:
-    def __init__(self, models: list[str], budget_cap_usd: float = 0.60, max_retries: int = 2):
+    """FR-15: Multi-provider model router with role selection, jittered 429/5xx backoff, failover, and budget cap."""
+
+    def __init__(
+        self,
+        models: list[str],
+        budget_cap_usd: float = 0.60,
+        max_retries: int = 2,
+        role_models: dict[str, str] | None = None,
+    ):
         self.models = models
         self.budget_cap_usd = budget_cap_usd
         self.max_retries = max_retries
+        self.role_models = role_models or self._load_role_models()
         self.total_tokens = 0
         self.total_cost_usd = 0.0
+        self._lock = threading.Lock()
+        self.cache_tracker = PromptCacheTracker()
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None):
-        if self.total_cost_usd >= self.budget_cap_usd:
-            raise BudgetExceededError(
-                f"Budget cap reached (${self.total_cost_usd:.4f} / ${self.budget_cap_usd:.2f})."
-            )
+    def _load_role_models(self) -> dict[str, str]:
+        for path in (Path.home() / ".forge" / "settings.json", Path(".forge/settings.json")):
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    roles = data.get("models", {}).get("roles", {})
+                    if isinstance(roles, dict):
+                        return {str(k).lower(): str(v) for k, v in roles.items()}
+                except Exception:
+                    continue
+        return {}
 
+    def get_model_for_role(self, role: str) -> str:
+        return self.role_models.get(role.lower(), self.models[0])
+
+    def _sanitize_messages(self, messages: list[dict]) -> list[dict]:
+        """NFR Security: Recursively redact all secrets across content & tool_calls before any LLM call."""
+        return redact_structure(messages)
+
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        preferred_model: str | None = None,
+        role: str | None = None,
+        on_token: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ):
+        with self._lock:
+            if self.total_cost_usd >= self.budget_cap_usd:
+                raise BudgetExceededError(
+                    f"Budget cap reached (${self.total_cost_usd:.4f} / ${self.budget_cap_usd:.2f})."
+                )
+
+        import litellm
+        litellm.suppress_debug_info = True
+
+        safe_messages = self._sanitize_messages(messages)
+        chosen = preferred_model or (self.get_model_for_role(role) if role else None)
+        candidate_models = [chosen] + [m for m in self.models if m != chosen] if chosen else self.models
         last_error = None
 
-        for model in self.models:
+        for model in candidate_models:
             for attempt in range(self.max_retries):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Cancelled via Esc before LLM request.")
                 try:
-                    kwargs = {"model": model, "messages": messages, "timeout": 30}
+                    kwargs: dict = {"model": model, "messages": safe_messages, "timeout": 30}
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
 
                     response = litellm.completion(**kwargs)
 
-                    # Token සහ Cost ගණනය කරනවා
+                    if on_token is not None:
+                        content = getattr(response.choices[0].message, "content", None)
+                        if isinstance(content, str) and content:
+                            on_token(content)
+
                     usage = getattr(response, "usage", None)
-                    if usage:
-                        self.total_tokens += getattr(usage, "total_tokens", 0)
+                    toks = getattr(usage, "total_tokens", 0) if usage else 0
+                    prompt_toks = getattr(usage, "prompt_tokens", 0) if usage else 0
+                    cached_toks = 0
+                    if usage is not None:
+                        details = getattr(usage, "prompt_tokens_details", None)
+                        if details is not None:
+                            cached_toks = getattr(details, "cached_tokens", 0) or 0
+                    if toks == 0:
+                        toks = count_exact_tokens(safe_messages, model=model)
+
                     try:
-                        cost = litellm.completion_cost(completion_response=response)
-                        self.total_cost_usd += float(cost)
+                        cost = float(litellm.completion_cost(completion_response=response))
                     except Exception:
-                        pass
+                        cost = (toks / 1_000_000) * 0.60  # Conservative fallback estimate
+
+                    with self._lock:
+                        self.total_tokens += int(toks)
+                        self.total_cost_usd += cost
+                        self.cache_tracker.record_request(
+                            safe_messages,
+                            cached_tokens_from_api=int(cached_toks),
+                            prompt_tokens_from_api=int(prompt_toks),
+                        )
 
                     return response
 
@@ -52,6 +129,9 @@ class ModelRouter:
                     last_error = e
                     short_err = str(e).splitlines()[0][:120]
                     print(f"  [Router] {model} retry {attempt + 1}/{self.max_retries} ({short_err})")
-                    time.sleep((1.5 ** attempt) + random.uniform(0, 0.3))
+                    if not _is_retryable_error(e):
+                        break  # Fail over immediately on non-retryable error
+                    if attempt + 1 < self.max_retries:
+                        time.sleep((1.5 ** attempt) + random.uniform(0, 0.3))
 
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
