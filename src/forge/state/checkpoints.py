@@ -1,28 +1,40 @@
 import copy
 import json
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 CHECKPOINT_FILE = Path(".forge/checkpoints.json")
 TURN_ARCHIVE_FILE = Path(".forge/turn_snapshots.json")
+_CHECKPOINT_LOCK = threading.RLock()
 
 
 def _load_json(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    with _CHECKPOINT_LOCK:
+        if not path.is_file():
+            return []
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
 
 
 def _save_json(path: Path, items: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(items[-100:], indent=2, default=str), encoding="utf-8")
-    os.replace(tmp, path)
+    with _CHECKPOINT_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text(json.dumps(items[-100:], indent=2, default=str), encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01)
 
 
 def snapshot_file(path: Path) -> None:

@@ -130,8 +130,8 @@ def main(
     resume: bool = typer.Option(False, "--resume", help="Resume last saved session"),
     mcp_server: bool = typer.Option(False, "--mcp-server", help="Start FORGE as an MCP stdio server"),
     jsonrpc: bool = typer.Option(False, "--jsonrpc", help="Start FORGE as a JSON-RPC 2.0 IDE server over stdio"),
-    dashboard: bool = typer.Option(False, "--dashboard", help="Launch live local observability web dashboard"),
-    dashboard_port: int = typer.Option(8765, "--dashboard-port", help="Port for local observability dashboard"),
+    dashboard: bool = typer.Option(False, "--dashboard", help="Launch live local web control center dashboard"),
+    port: int = typer.Option(8765, "--port", "--dashboard-port", help="Port for local web control center dashboard"),
     replay: Path | None = typer.Option(None, "--replay", help="Replay a recorded JSONL transcript"),
 ):
     if mcp_server:
@@ -139,8 +139,8 @@ def main(
         return
 
     if dashboard:
-        console.print(f"[green]Starting FORGE Observability Dashboard at http://127.0.0.1:{dashboard_port}[/green]")
-        start_dashboard(port=dashboard_port)
+        console.print(f"[green]Starting FORGE Web Control Center at http://127.0.0.1:{port}[/green]")
+        start_dashboard(port=port)
         return
 
     if replay is not None:
