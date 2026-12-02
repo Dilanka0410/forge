@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Callable
 from pydantic import BaseModel
 from crewai.flow.flow import Flow, start, listen, router as flow_router
@@ -11,6 +12,7 @@ from crewai.flow.flow import Flow, start, listen, router as flow_router
 from forge.orchestrator.router import ModelRouter, BudgetExceededError
 from forge.orchestrator.verify import run_self_verification
 from forge.tools.registry import get_all_tool_schemas, execute_tool
+from forge.context.indexer import generate_repo_map
 from forge.context.loader import (
     load_forge_context,
     expand_at_mentions,
@@ -80,10 +82,38 @@ class EscInterruptMonitor:
         self._stop.set()
 
 
+def _normalize_tool_call_key(tool_name: str, raw_args: str) -> str:
+    """Normalize (tool_name, arguments) into a deterministic deduplication key."""
+    try:
+        parsed = json.loads(raw_args) if raw_args else {}
+        norm_args = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    except Exception:
+        norm_args = (raw_args or "").strip()
+    return f"{tool_name}:{norm_args}"
+
+
+def _is_tool_result_failure(result_str: str) -> bool:
+    """Return True if a serialized tool result represents an error or non-zero exit."""
+    try:
+        data = json.loads(result_str)
+        if isinstance(data, dict):
+            if data.get("error"):
+                return True
+            if "exit_code" in data and data.get("exit_code") not in (0, None):
+                return True
+            if data.get("all_passed") is False:
+                return True
+            return False
+    except Exception:
+        pass
+    return '"error"' in result_str[:120]
+
+
 class TurnFlowState(BaseModel):
     step: int = 0
     done: bool = False
     final_reply: str = ""
+    failure_streaks: dict[str, int] = {}
 
 
 class AgentTurnFlow(Flow[TurnFlowState]):
@@ -98,6 +128,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
     def begin_turn(self):
         self.state.step = 0
         self.state.done = False
+        self.state.failure_streaks = {}
 
     @flow_router(begin_turn)
     def route_next(self):
@@ -159,13 +190,35 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                     print(f"  [Tool Call] {tc.function.name}({tc.function.arguments})")
 
             with ThreadPoolExecutor() as pool:
-                futures = [
-                    (tc, pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted))
-                    for tc in msg.tool_calls
-                ]
-                for tc, future in futures:
+                pending = []
+                for tc in msg.tool_calls:
+                    call_key = _normalize_tool_call_key(tc.function.name, tc.function.arguments)
+                    if self.state.failure_streaks.get(call_key, 0) >= 2:
+                        blocked_msg = json.dumps(
+                            {
+                                "error": (
+                                    f"Circuit Breaker: '{tc.function.name}' with identical arguments failed twice in a row. "
+                                    "Change strategy, inspect the full traceback and workspace environment, "
+                                    "or install missing packages via `uv add` before retrying."
+                                ),
+                                "error_type": "circuit_breaker",
+                                "blocked_tool": tc.function.name,
+                            }
+                        )
+                        pending.append((tc, call_key, None, blocked_msg))
+                    else:
+                        fut = pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted)
+                        pending.append((tc, call_key, fut, None))
+
+                for tc, call_key, future, precomputed in pending:
                     with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
-                        result = future.result()
+                        result = precomputed if precomputed is not None else future.result()
+
+                    if precomputed is None:
+                        if _is_tool_result_failure(result):
+                            self.state.failure_streaks[call_key] = self.state.failure_streaks.get(call_key, 0) + 1
+                        else:
+                            self.state.failure_streaks.pop(call_key, None)
 
                     if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
                         self.agent.needs_verification = True
@@ -251,6 +304,7 @@ class AgentLoop:
         self.auto_verify = auto_verify
         self.on_event = on_event
         self.turn_count = 0
+        self.last_turn_steps = 0
         self.needs_verification = False
         self.active_esc: EscInterruptMonitor | None = None
 
@@ -310,6 +364,10 @@ class AgentLoop:
 
         record_turn_checkpoint(self.turn_count, self.messages)
         enriched_input = expand_at_mentions(user_input)
+        if self.turn_count == 1:
+            repo_map = generate_repo_map(Path.cwd(), max_chars=1500)
+            if repo_map:
+                enriched_input = f"## Repository Map\n{repo_map}\n\n{enriched_input}"
         self.messages.append({"role": "user", "content": enriched_input})
         append_transcript("user_prompt", {"turn": self.turn_count, "prompt": user_input})
         self._persist_mid_turn()
@@ -325,6 +383,7 @@ class AgentLoop:
             with trace_span("forge.agent_turn", {"turn": self.turn_count}):
                 flow = AgentTurnFlow(agent_loop=self, esc_monitor=esc)
                 reply = str(flow.kickoff() or flow.state.final_reply)
+                self.last_turn_steps = flow.state.step
         except BudgetExceededError:
             raise
         except KeyboardInterrupt:

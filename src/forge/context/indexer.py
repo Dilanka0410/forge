@@ -96,7 +96,7 @@ class IncrementalCodeIndex:
                 continue
         return results
 
-    def update_incremental(self) -> int:
+    def update_incremental(self, persist: bool = True) -> int:
         """Only re-parses files whose mtime or size changed since last index run."""
         files_map: dict = self.data.setdefault("files", {})
         seen: set[str] = set()
@@ -118,7 +118,8 @@ class IncrementalCodeIndex:
 
         if updated_count > 0:
             self._dirty_vectors = True
-            self._save()
+            if persist:
+                self._save()
         return updated_count
 
     def _extract_file_symbols(self, path: Path, rel: str, mtime: float, size: int) -> dict:
@@ -250,3 +251,46 @@ def code_search(symbol: str) -> dict:
     if _INDEX.root != WORKSPACE_ROOT.resolve():
         _INDEX = IncrementalCodeIndex(root=WORKSPACE_ROOT)
     return _INDEX.query_symbol(symbol)
+
+
+_ROOT_MANIFESTS = ("pyproject.toml", "uv.lock", "package.json", "Cargo.toml", "go.mod", "FORGE.md")
+
+
+def generate_repo_map(root: Path | None = None, max_chars: int = 1500) -> str:
+    """Build a compact zero-turn repository overview (manifests + file tree + top symbols)."""
+    target_root = (root or Path.cwd()).resolve()
+    if not target_root.is_dir():
+        return ""
+
+    idx = IncrementalCodeIndex(root=target_root)
+    idx.update_incremental(persist=False)
+    files_map: dict = idx.data.get("files", {})
+
+    lines: list[str] = []
+    manifests = [name for name in _ROOT_MANIFESTS if (target_root / name).is_file()]
+    if manifests:
+        lines.append(f"Root manifests: {', '.join(manifests)}")
+
+    for rel in sorted(files_map.keys()):
+        defs = files_map[rel].get("defs", [])
+        top_syms = []
+        for d in defs:
+            name = d.get("name")
+            if name and name not in top_syms:
+                top_syms.append(name)
+            if len(top_syms) >= 6:
+                break
+        entry = f"- {rel}: {', '.join(top_syms)}" if top_syms else f"- {rel}"
+        candidate = "\n".join(lines + [entry])
+        if len(candidate) > max_chars:
+            omitted = len(files_map) - len([ln for ln in lines if ln.startswith("- ")])
+            footer = f"... ({omitted} more files)" if omitted > 0 else "..."
+            if len("\n".join(lines + [footer])) <= max_chars:
+                lines.append(footer)
+            break
+        lines.append(entry)
+
+    result = "\n".join(lines)
+    if len(result) > max_chars:
+        return result[: max(0, max_chars - 3)] + "..."
+    return result
