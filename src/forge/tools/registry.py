@@ -319,7 +319,7 @@ BASE_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "VerifyProject",
-            "description": "Run detected build, lint, type-check, and test suites and capture git diff evidence (FR-13).",
+            "description": "Run detected build, lint, type-check, and test suites from workspace root (using uv run pytest -v or .venv Python when present) and capture git diff evidence (FR-13).",
             "parameters": {"type": "object", "properties": {}},
         },
     },

@@ -238,7 +238,7 @@ class AgentLoop:
     def __init__(
         self,
         router: ModelRouter,
-        max_turns: int = 20,
+        max_turns: int = 35,
         max_tokens_per_turn: int = 110000,
         stream_json: bool = False,
         auto_verify: bool = True,
@@ -261,6 +261,9 @@ class AgentLoop:
             "You are FORGE, an autonomous software engineering CLI agent. "
             "Explore repositories accurately using Glob, Grep, CodeSearch, and Read. "
             "Always Read a file before calling Edit, MultiEdit, or Write. "
+            "Batch multiple edits to the same file into a single MultiEdit call, "
+            "never repeat the exact same failing shell command more than twice without reading the full traceback and environment, "
+            "and run Python pytest from the workspace root. "
             "After making code changes, call VerifyProject to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report."
         )
         if project_context:

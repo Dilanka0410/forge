@@ -6,6 +6,17 @@ from pathlib import Path
 from forge.sandbox.guard import WORKSPACE_ROOT, redact_secrets
 
 
+def _resolve_venv_python(root: Path) -> Path | None:
+    """Return the project .venv Python executable if present."""
+    for candidate in (
+        root / ".venv" / "Scripts" / "python.exe",
+        root / ".venv" / "bin" / "python",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, str]]:
     """FR-13: Auto-detect project build, lint, type-check, and test commands."""
     commands: list[dict[str, str]] = []
@@ -16,7 +27,18 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
             commands.append({"stage": "lint", "command": "ruff check ."})
         if shutil.which("mypy"):
             commands.append({"stage": "typecheck", "command": "mypy src"})
-        commands.append({"stage": "test", "command": f"{py} -m pytest -q"})
+        venv_py = _resolve_venv_python(root)
+        has_uv_lock = (root / "uv.lock").exists()
+        has_venv = (root / ".venv").is_dir()
+        if has_uv_lock and shutil.which("uv"):
+            test_cmd = "uv run pytest -v"
+        elif venv_py is not None:
+            test_cmd = f'"{venv_py}" -m pytest -v'
+        elif has_uv_lock or has_venv:
+            test_cmd = f"{py} -m pytest -v"
+        else:
+            test_cmd = f"{py} -m pytest -q"
+        commands.append({"stage": "test", "command": test_cmd})
 
     if (root / "package.json").exists():
         try:

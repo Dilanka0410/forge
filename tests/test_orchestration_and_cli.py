@@ -169,3 +169,44 @@ def test_self_verification_and_headless_stream_json_cli(tmp_path, monkeypatch):
     assert lines[0]["type"] == "start"
     assert lines[-1]["type"] == "result"
     assert lines[-1]["status"] == "success"
+
+
+def test_agent_defaults_verify_uv_venv_and_fix_tests_command(tmp_path, monkeypatch):
+    from forge.interface.cli import load_custom_slash_command
+
+    # 1. AgentLoop default max_turns=35, explicit override, and system prompt efficiency instructions
+    router = ModelRouter(models=["mock/model"])
+    default_agent = AgentLoop(router=router)
+    assert default_agent.max_turns == 35
+    sys_prompt = default_agent.messages[0]["content"]
+    assert "MultiEdit" in sys_prompt
+    assert "pytest" in sys_prompt
+    assert "workspace root" in sys_prompt
+
+    custom_agent = AgentLoop(router=router, max_turns=7)
+    assert custom_agent.max_turns == 7
+
+    # 2. VerifyProject detection prefers uv run pytest -v with uv.lock, or .venv Python -m pytest -v
+    proj_uv = tmp_path / "proj_uv"
+    proj_uv.mkdir()
+    (proj_uv / "pyproject.toml").write_text("[project]\nname='uvproj'\n", encoding="utf-8")
+    (proj_uv / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/uv" if cmd == "uv" else None)
+    uv_cmds = detect_verification_commands(proj_uv)
+    assert any(c["stage"] == "test" and c["command"] == "uv run pytest -v" for c in uv_cmds)
+
+    proj_venv = tmp_path / "proj_venv"
+    (proj_venv / ".venv" / "Scripts").mkdir(parents=True)
+    (proj_venv / "pyproject.toml").write_text("[project]\nname='venvproj'\n", encoding="utf-8")
+    venv_py = proj_venv / ".venv" / "Scripts" / "python.exe"
+    venv_py.write_text("", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda cmd: None)
+    venv_cmds = detect_verification_commands(proj_venv)
+    assert any(c["stage"] == "test" and f'"{venv_py}" -m pytest -v' == c["command"] for c in venv_cmds)
+
+    # 3. .forge/commands/fix-tests.md renders with $ARGUMENTS
+    rendered = load_custom_slash_command("/fix-tests tests/test_forge_core.py")
+    assert rendered is not None
+    assert "tests/test_forge_core.py" in rendered
+    assert "MultiEdit" in rendered
+    assert "uv run pytest -v" in rendered
