@@ -181,3 +181,15 @@ def tag_untrusted(content: str, source: str) -> str:
     """Wrap untrusted file/web/MCP output with clear data boundaries and redacted secrets."""
     safe = redact_secrets(content)
     return f"<untrusted_data source=\"{source}\">\n{safe}\n</untrusted_data>"
+
+
+def build_non_interactive_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an environment dict configured for UTF-8, non-interactive subprocess execution."""
+    env = dict(base_env if base_env is not None else os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PIP_NO_INPUT", "1")
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("NPM_CONFIG_YES", "true")
+    env.setdefault("npm_config_yes", "true")
+    return env

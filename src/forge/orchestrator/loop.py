@@ -238,7 +238,7 @@ class AgentLoop:
     def __init__(
         self,
         router: ModelRouter,
-        max_turns: int = 35,
+        max_turns: int = 40,
         max_tokens_per_turn: int = 110000,
         stream_json: bool = False,
         auto_verify: bool = True,
@@ -260,11 +260,13 @@ class AgentLoop:
         base_prompt = (
             "You are FORGE, an autonomous software engineering CLI agent. "
             "Explore repositories accurately using Glob, Grep, CodeSearch, and Read. "
-            "Always Read a file before calling Edit, MultiEdit, or Write. "
-            "Batch multiple edits to the same file into a single MultiEdit call, "
-            "never repeat the exact same failing shell command more than twice without reading the full traceback and environment, "
-            "and run Python pytest from the workspace root. "
-            "After making code changes, call VerifyProject to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report."
+            "Follow strict software-engineering discipline:\n"
+            "1. Bootstrap & install dependencies first (`uv init`/`uv add` for Python, `npm install` for Node) before writing feature modules.\n"
+            "2. Always `Read` a file before calling `Edit`, `MultiEdit`, or `Write`, and batch multiple changes in the same file into a single `MultiEdit` call.\n"
+            "3. Always execute Python commands inside the project's virtual environment (`uv run ...` or `.venv` Python) from the workspace root, never bare global `pytest` or `python`.\n"
+            "4. Never repeat the exact same failing command more than twice; inspect the full traceback and workspace environment first.\n"
+            "5. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
+            "6. After making code changes, call `VerifyProject` to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"

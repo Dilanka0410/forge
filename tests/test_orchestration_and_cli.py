@@ -173,20 +173,23 @@ def test_self_verification_and_headless_stream_json_cli(tmp_path, monkeypatch):
 
 def test_agent_defaults_verify_uv_venv_and_fix_tests_command(tmp_path, monkeypatch):
     from forge.interface.cli import load_custom_slash_command
+    from forge.tools.shell_tool import ShellSession, _normalize_windows_command
 
-    # 1. AgentLoop default max_turns=35, explicit override, and system prompt efficiency instructions
+    # 1. AgentLoop default max_turns=40, explicit override, and Claude-grade system prompt rules
     router = ModelRouter(models=["mock/model"])
     default_agent = AgentLoop(router=router)
-    assert default_agent.max_turns == 35
+    assert default_agent.max_turns == 40
     sys_prompt = default_agent.messages[0]["content"]
+    assert "uv init" in sys_prompt
     assert "MultiEdit" in sys_prompt
-    assert "pytest" in sys_prompt
+    assert "uv run" in sys_prompt
+    assert "Tester" in sys_prompt
     assert "workspace root" in sys_prompt
 
     custom_agent = AgentLoop(router=router, max_turns=7)
     assert custom_agent.max_turns == 7
 
-    # 2. VerifyProject detection prefers uv run pytest -v with uv.lock, or .venv Python -m pytest -v
+    # 2. VerifyProject detection across Python (uv.lock, .venv, bare pytest), Node, Go, Rust
     proj_uv = tmp_path / "proj_uv"
     proj_uv.mkdir()
     (proj_uv / "pyproject.toml").write_text("[project]\nname='uvproj'\n", encoding="utf-8")
@@ -204,7 +207,29 @@ def test_agent_defaults_verify_uv_venv_and_fix_tests_command(tmp_path, monkeypat
     venv_cmds = detect_verification_commands(proj_venv)
     assert any(c["stage"] == "test" and f'"{venv_py}" -m pytest -v' == c["command"] for c in venv_cmds)
 
-    # 3. .forge/commands/fix-tests.md renders with $ARGUMENTS
+    proj_py = tmp_path / "proj_py"
+    (proj_py / "tests").mkdir(parents=True)
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/pytest" if cmd == "pytest" else None)
+    py_cmds = detect_verification_commands(proj_py)
+    assert any(c["stage"] == "test" and c["command"] == "pytest -v" for c in py_cmds)
+
+    # 3. ShellSession Windows paths, persistent venv activation, and non-interactive stdin
+    sess = ShellSession(root=proj_venv)
+    (proj_venv / ".venv" / "Scripts" / "activate").write_text("", encoding="utf-8")
+    act_res = sess.run("source .venv/bin/activate")
+    assert act_res["exit_code"] == 0
+    assert sess.env["VIRTUAL_ENV"] == str((proj_venv / ".venv").resolve())
+    path_val = sess.env.get("PATH") or sess.env.get("Path", "")
+    assert str((proj_venv / ".venv" / "Scripts").resolve()) in path_val
+    assert sess.run("cd /d .venv")["exit_code"] == 0
+    assert "Scripts" in _normalize_windows_command(".venv/Scripts/python.exe -V", proj_venv)
+
+    clean_sess = ShellSession(root=proj_py)
+    stdin_res = clean_sess.run('python -c "import sys; print(repr(sys.stdin.read()))"')
+    assert stdin_res["exit_code"] == 0
+    assert "''" in stdin_res["stdout"]
+
+    # 4. .forge/commands/fix-tests.md renders with $ARGUMENTS
     rendered = load_custom_slash_command("/fix-tests tests/test_forge_core.py")
     assert rendered is not None
     assert "tests/test_forge_core.py" in rendered

@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from forge.sandbox.guard import WORKSPACE_ROOT, redact_secrets
+from forge.sandbox.guard import WORKSPACE_ROOT, build_non_interactive_env, redact_secrets
 
 
 def _resolve_venv_python(root: Path) -> Path | None:
@@ -21,23 +21,32 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
     """FR-13: Auto-detect project build, lint, type-check, and test commands."""
     commands: list[dict[str, str]] = []
     py = f'"{sys.executable}"'
+    has_uv_lock = (root / "uv.lock").exists()
+    has_venv = (root / ".venv").is_dir()
+    is_python_project = (
+        (root / "pyproject.toml").exists()
+        or (root / "pytest.ini").exists()
+        or (root / "tests").is_dir()
+        or has_uv_lock
+        or has_venv
+    )
 
-    if (root / "pyproject.toml").exists() or (root / "pytest.ini").exists() or (root / "tests").is_dir():
+    if is_python_project:
         if shutil.which("ruff"):
             commands.append({"stage": "lint", "command": "ruff check ."})
         if shutil.which("mypy"):
             commands.append({"stage": "typecheck", "command": "mypy src"})
         venv_py = _resolve_venv_python(root)
-        has_uv_lock = (root / "uv.lock").exists()
-        has_venv = (root / ".venv").is_dir()
         if has_uv_lock and shutil.which("uv"):
             test_cmd = "uv run pytest -v"
         elif venv_py is not None:
             test_cmd = f'"{venv_py}" -m pytest -v'
         elif has_uv_lock or has_venv:
             test_cmd = f"{py} -m pytest -v"
+        elif shutil.which("pytest"):
+            test_cmd = "pytest -v"
         else:
-            test_cmd = f"{py} -m pytest -q"
+            test_cmd = f"{py} -m pytest -v"
         commands.append({"stage": "test", "command": test_cmd})
 
     if (root / "package.json").exists():
@@ -75,19 +84,24 @@ def run_self_verification() -> dict:
     results = []
     all_passed = True
 
+    env = build_non_interactive_env()
+
     for item in cmds:
         try:
             proc = subprocess.run(
                 item["command"],
                 shell=True,
                 cwd=str(WORKSPACE_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
             )
             passed = proc.returncode == 0
             exit_code = proc.returncode
-            raw_out = (proc.stdout + "\n" + proc.stderr).strip()
+            raw_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         except Exception as e:
             passed = False
             exit_code = 1
@@ -109,8 +123,10 @@ def run_self_verification() -> dict:
     diff_proc = subprocess.run(
         ["git", "diff", "--stat"],
         cwd=str(WORKSPACE_ROOT),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     diff_stat = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
 
