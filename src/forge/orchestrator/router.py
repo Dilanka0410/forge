@@ -8,6 +8,11 @@ from forge.sandbox.guard import redact_structure
 from forge.context.loader import PromptCacheTracker, count_exact_tokens
 
 
+_STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
+_STANDARD_TOOL_CALL_KEYS = {"id", "type", "function"}
+_STANDARD_FUNCTION_KEYS = {"name", "arguments"}
+
+
 class BudgetExceededError(Exception):
     pass
 
@@ -55,8 +60,42 @@ class ModelRouter:
         return self.role_models.get(role.lower(), self.models[0])
 
     def _sanitize_messages(self, messages: list[dict]) -> list[dict]:
-        """NFR Security: Recursively redact all secrets across content & tool_calls before any LLM call."""
-        return redact_structure(messages)
+        """Strip provider-specific extra fields and redact secrets before any LLM call."""
+        normalized: list[dict] = []
+        for msg in messages:
+            raw = msg.model_dump() if hasattr(msg, "model_dump") else msg
+            if not isinstance(raw, dict):
+                normalized.append(raw)
+                continue
+            cleaned: dict = {}
+            for key in _STANDARD_MESSAGE_KEYS:
+                if key not in raw:
+                    continue
+                val = raw[key]
+                if key == "tool_calls":
+                    if not val:
+                        continue
+                    cleaned_tcs = []
+                    for tc in val:
+                        tc_raw = tc.model_dump() if hasattr(tc, "model_dump") else tc
+                        if not isinstance(tc_raw, dict):
+                            cleaned_tcs.append(tc_raw)
+                            continue
+                        tc_clean = {k: tc_raw[k] for k in _STANDARD_TOOL_CALL_KEYS if k in tc_raw}
+                        if isinstance(tc_clean.get("function"), dict):
+                            tc_clean["function"] = {
+                                fk: tc_clean["function"][fk]
+                                for fk in _STANDARD_FUNCTION_KEYS
+                                if fk in tc_clean["function"]
+                            }
+                        cleaned_tcs.append(tc_clean)
+                    cleaned[key] = cleaned_tcs
+                elif key in ("name", "tool_call_id") and val is None:
+                    continue
+                else:
+                    cleaned[key] = val
+            normalized.append(cleaned)
+        return redact_structure(normalized)
 
     def chat(
         self,

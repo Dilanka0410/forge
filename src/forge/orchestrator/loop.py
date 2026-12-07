@@ -109,6 +109,56 @@ def _is_tool_result_failure(result_str: str) -> bool:
     return '"error"' in result_str[:120]
 
 
+def recover_dangling_tool_calls(messages: list[dict]) -> bool:
+    """Ensure every assistant tool_calls message is followed by matching tool responses."""
+    repaired: list[dict] = []
+    changed = False
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        repaired.append(msg)
+        tool_calls = msg.get("tool_calls") if isinstance(msg, dict) and msg.get("role") == "assistant" else None
+        if not tool_calls:
+            i += 1
+            continue
+
+        expected_ids = [tc.get("id") for tc in tool_calls if isinstance(tc, dict) and tc.get("id")]
+        j = i + 1
+        answered_ids: set[str] = set()
+        while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+            repaired.append(messages[j])
+            tid = messages[j].get("tool_call_id")
+            if tid:
+                answered_ids.add(tid)
+            j += 1
+
+        missing_ids = [tid for tid in expected_ids if tid not in answered_ids]
+        if missing_ids:
+            changed = True
+            for tid in missing_ids:
+                repaired.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tid,
+                        "content": json.dumps(
+                            {
+                                "error": "Tool call cancelled due to Esc interrupt.",
+                                "error_type": "interrupted",
+                            }
+                        ),
+                    }
+                )
+        elif not expected_ids:
+            changed = True
+            repaired.pop()
+        i = j
+
+    if changed:
+        messages[:] = repaired
+    return changed
+
+
 class TurnFlowState(BaseModel):
     step: int = 0
     done: bool = False
@@ -135,6 +185,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         if self.state.done:
             return "finish"
         if self.esc.interrupted.is_set():
+            recover_dangling_tool_calls(self.agent.messages)
             self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
             return "finish"
         if self.state.step >= self.agent.max_turns:
@@ -168,6 +219,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                     chat_kwargs["cancel_event"] = self.esc.interrupted
                 response = self.agent.router.chat(self.agent.messages, **chat_kwargs)
             except InterruptedError:
+                recover_dangling_tool_calls(self.agent.messages)
                 self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
                 self.state.done = True
                 return
@@ -176,6 +228,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         emit_span("llm_turn", {"step": self.state.step, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)})
 
         if self.esc.interrupted.is_set():
+            recover_dangling_tool_calls(self.agent.messages)
             self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
             self.state.done = True
             return
@@ -210,31 +263,38 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                         fut = pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted)
                         pending.append((tc, call_key, fut, None))
 
-                for tc, call_key, future, precomputed in pending:
-                    with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
-                        result = precomputed if precomputed is not None else future.result()
+                try:
+                    for tc, call_key, future, precomputed in pending:
+                        with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
+                            result = precomputed if precomputed is not None else future.result()
 
-                    if precomputed is None:
-                        if _is_tool_result_failure(result):
-                            self.state.failure_streaks[call_key] = self.state.failure_streaks.get(call_key, 0) + 1
-                        else:
-                            self.state.failure_streaks.pop(call_key, None)
+                        if precomputed is None:
+                            if _is_tool_result_failure(result):
+                                self.state.failure_streaks[call_key] = self.state.failure_streaks.get(call_key, 0) + 1
+                            else:
+                                self.state.failure_streaks.pop(call_key, None)
 
-                    if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
-                        self.agent.needs_verification = True
-                    elif tc.function.name == "VerifyProject":
-                        self.agent.needs_verification = False
+                        if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
+                            self.agent.needs_verification = True
+                        elif tc.function.name == "VerifyProject":
+                            self.agent.needs_verification = False
 
-                    emit_span("tool_call", {"tool": tc.function.name, "call_id": tc.id})
-                    append_transcript("tool_call", {"tool": tc.function.name, "arguments": tc.function.arguments, "result_preview": result[:400]})
-                    self.agent._emit_event("tool_result", {"tool": tc.function.name, "result_preview": result[:400]})
-                    self.agent.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": result,
-                        }
-                    )
+                        emit_span("tool_call", {"tool": tc.function.name, "call_id": tc.id})
+                        append_transcript("tool_call", {"tool": tc.function.name, "arguments": tc.function.arguments, "result_preview": result[:400]})
+                        self.agent._emit_event("tool_result", {"tool": tc.function.name, "result_preview": result[:400]})
+                        self.agent.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": result,
+                            }
+                        )
+                except InterruptedError:
+                    recover_dangling_tool_calls(self.agent.messages)
+                    self.agent._persist_mid_turn()
+                    self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+                    self.state.done = True
+                    return
 
             # Crash-safe atomic persistence after every tool batch (FR-10)
             self.agent._persist_mid_turn()
@@ -315,12 +375,18 @@ class AgentLoop:
             "You are FORGE, an autonomous software engineering CLI agent. "
             "Explore repositories accurately using Glob, Grep, CodeSearch, and Read. "
             "Follow strict software-engineering discipline:\n"
-            "1. Bootstrap & install dependencies first (`uv init`/`uv add` for Python, `npm install` for Node) before writing feature modules.\n"
-            "2. Always `Read` a file before calling `Edit`, `MultiEdit`, or `Write`, and batch multiple changes in the same file into a single `MultiEdit` call.\n"
-            "3. Always execute Python commands inside the project's virtual environment (`uv run ...` or `.venv` Python) from the workspace root, never bare global `pytest` or `python`.\n"
-            "4. Never repeat the exact same failing command more than twice; inspect the full traceback and workspace environment first.\n"
-            "5. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
-            "6. After making code changes, call `VerifyProject` to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report."
+            "1. Bootstrap & install dependencies first (`uv init`/`uv add` or `uv venv` + `uv pip install` for Python, `npm install` for Node) before writing feature modules.\n"
+            "2. NEVER paste code in chat telling the user to create files manually, and NEVER ask the user to manually install packages or run tests. Always write files via `Write`/`MultiEdit`, create `.venv` and install all required dependencies (`uv venv` + `uv pip install ...` or `npm install`), and run `VerifyProject` until all tests pass.\n"
+            "3. Always `Read` a file before calling `Edit`, `MultiEdit`, or `Write`, and batch multiple changes in the same file into a single `MultiEdit` call.\n"
+            "4. Always execute Python commands inside the project's virtual environment (`uv run ...` or `.venv` Python) from the workspace root, never bare global `pytest` or `python`.\n"
+            "5. Never repeat the exact same failing command more than twice; inspect the full traceback and workspace environment first.\n"
+            "6. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
+            "7. After making code changes, call `VerifyProject` to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report.\n\n"
+            "## Modern Web App Craftsmanship Blueprint\n"
+            "When asked to build a website or full-stack web app, always:\n"
+            "a) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
+            "b) Auto-seed realistic sample data on first startup (e.g., initial products/tasks/records in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
+            "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until 100% green."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"
@@ -358,6 +424,7 @@ class AgentLoop:
 
     def run_turn(self, user_input: str) -> str:
         self.turn_count += 1
+        recover_dangling_tool_calls(self.messages)
         hook_ok, hook_msg = run_hooks("UserPromptSubmit", {"prompt": user_input})
         if not hook_ok:
             return f"[Blocked by UserPromptSubmit hook]: {hook_msg}"
@@ -386,11 +453,18 @@ class AgentLoop:
                 self.last_turn_steps = flow.state.step
         except BudgetExceededError:
             raise
+        except InterruptedError:
+            esc.trigger()
+            recover_dangling_tool_calls(self.messages)
+            reply = "[Interrupted via Esc — files and shell left in consistent state]"
         except KeyboardInterrupt:
             esc.trigger()
+            recover_dangling_tool_calls(self.messages)
             reply = "[Interrupted by user]"
         finally:
             esc.stop()
+            if esc.interrupted.is_set():
+                recover_dangling_tool_calls(self.messages)
             self.active_esc = None
             self._persist_mid_turn()
             run_hooks("Stop", {"turn": self.turn_count, "cost_usd": self.router.total_cost_usd})

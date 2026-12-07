@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -38,13 +39,13 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
             commands.append({"stage": "typecheck", "command": "mypy src"})
         venv_py = _resolve_venv_python(root)
         if has_uv_lock and shutil.which("uv"):
-            test_cmd = "uv run pytest -v"
+            test_cmd = "uv run python -m pytest -v"
         elif venv_py is not None:
             test_cmd = f'"{venv_py}" -m pytest -v'
         elif has_uv_lock or has_venv:
             test_cmd = f"{py} -m pytest -v"
         elif shutil.which("pytest"):
-            test_cmd = "pytest -v"
+            test_cmd = "python -m pytest -v"
         else:
             test_cmd = f"{py} -m pytest -v"
         commands.append({"stage": "test", "command": test_cmd})
@@ -85,6 +86,8 @@ def run_self_verification() -> dict:
     all_passed = True
 
     env = build_non_interactive_env()
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f".{os.pathsep}{existing_pp}" if existing_pp else "."
 
     for item in cmds:
         try:

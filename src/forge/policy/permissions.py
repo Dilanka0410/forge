@@ -14,12 +14,14 @@ console = Console()
 class PermissionMode(str, Enum):
     ASK = "ask"
     ACCEPT_EDITS = "accept-edits"
+    AUTONOMOUS = "autonomous"
     PLAN = "plan"
     BYPASS = "bypass"
 
 
 READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "TodoWrite", "TodoRead", "Recall", "CodeSearch", "ReadOutput"}
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit"}
+AUTO_APPROVED_ACCEPT_EDITS_TOOLS = EDIT_TOOLS | {"VerifyProject"}
 
 DESTRUCTIVE_EXECUTABLES = {
     "rm", "rmdir", "del", "rd", "format", "mkfs", "dd",
@@ -427,6 +429,131 @@ def evaluate_shell_ast(command: str) -> tuple[str, list[str], list[str]]:
     return max_risk, (reasons or ["Read-only command"]), flat_cmds
 
 
+SAFE_RUNNERS = {"pytest", "ruff", "mypy"}
+SAFE_PYTHON_MODULES = {"pytest", "venv", "ruff", "mypy"}
+SAFE_NPX_TOOLS = {"tsc", "vite", "eslint", "prettier", "vitest", "jest", "tailwindcss"}
+
+
+def _is_workspace_scoped_arg(arg: str, base_root: Path) -> bool:
+    """Reject path traversal, sensitive targets, and absolute paths outside the workspace."""
+    low = arg.lower().replace("\\", "/")
+    if ".." in low or low.startswith("//") or low.startswith("~/"):
+        return False
+    if any(tok in low for tok in SENSITIVE_ARG_TOKENS):
+        return False
+    # Check Windows drive-letter paths or Unix absolute paths (skip short flags like -m or /q)
+    if re.match(r"^[a-z]:[/\\]", low) or (low.startswith("/") and len(low) > 2):
+        try:
+            resolved = Path(arg).resolve()
+            resolved.relative_to(base_root)
+        except Exception:
+            return False
+    return True
+
+
+def _is_safe_dev_argv(argv: list[str], base_root: Path) -> bool:
+    """Return True if a single parsed command argv is a safe workspace-scoped env/package/test command."""
+    if not argv:
+        return False
+    if any(not _is_workspace_scoped_arg(a, base_root) for a in argv):
+        return False
+
+    exe_raw = argv[0]
+    exe = Path(exe_raw).name.lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    args = argv[1:]
+    args_low = [a.lower() for a in args]
+
+    if exe == "uv":
+        if not args_low:
+            return False
+        if args_low[0] in ("venv", "add", "sync"):
+            return True
+        if len(args_low) >= 2 and args_low[0] == "pip" and args_low[1] in ("install", "sync"):
+            return True
+        if args_low[0] == "run" and len(args) >= 2:
+            return _is_safe_dev_argv(args[1:], base_root)
+        return False
+
+    if exe in ("python", "python3", "py"):
+        if ("/" in exe_raw or "\\" in exe_raw) and not Path(exe_raw).is_absolute():
+            try:
+                (base_root / exe_raw).resolve().relative_to(base_root)
+            except Exception:
+                return False
+        if len(args_low) >= 2 and args_low[0] == "-m":
+            mod = args_low[1]
+            if mod in SAFE_PYTHON_MODULES:
+                return True
+            if mod == "pip" and len(args_low) >= 3 and args_low[2] == "install":
+                return True
+        return False
+
+    if exe in SAFE_RUNNERS:
+        return True
+
+    if exe in ("npm", "pnpm"):
+        if not args_low:
+            return False
+        if args_low[0] in ("install", "i", "ci", "test", "add"):
+            return True
+        if args_low[0] == "run" and len(args_low) >= 2 and args_low[1] in ("build", "lint", "typecheck", "test"):
+            return True
+        return False
+
+    if exe == "npx":
+        return bool(args_low) and args_low[0] in SAFE_NPX_TOOLS
+
+    return False
+
+
+def _has_subshells_or_unsafe_args(command: str, base_root: Path) -> bool:
+    """Return True if parsed Shell AST contains command substitutions or outside/traversal args."""
+    nodes = ShellASTParser(command).parse()
+
+    def _visit(node: ASTNode) -> bool:
+        if isinstance(node, LogicalNode):
+            return _visit(node.left) or _visit(node.right)
+        if isinstance(node, PipelineNode):
+            return any(_visit(c) for c in node.commands)
+        if isinstance(node, CommandNode):
+            if node.subshells:
+                return True
+            if any(not _is_workspace_scoped_arg(r.target, base_root) for r in node.redirects):
+                return True
+            return any(not _is_workspace_scoped_arg(a, base_root) for a in node.argv)
+        return True
+
+    return not nodes or any(_visit(n) for n in nodes)
+
+
+def is_safe_dev_command(command: str, ast_risk: str, workspace_root: Path | None = None) -> bool:
+    """Validate via Shell AST that every subcommand in `command` is a safe env/package/test command."""
+    if not command.strip() or ast_risk == "HIGH":
+        return False
+    base_root = (workspace_root or Path.cwd()).resolve()
+    nodes = ShellASTParser(command).parse()
+    if not nodes:
+        return False
+
+    def _visit(node: ASTNode) -> bool:
+        if isinstance(node, LogicalNode):
+            return _visit(node.left) and _visit(node.right)
+        if isinstance(node, PipelineNode):
+            return all(_visit(c) for c in node.commands)
+        if isinstance(node, CommandNode):
+            if node.subshells:
+                return False
+            for redir in node.redirects:
+                if not _is_workspace_scoped_arg(redir.target, base_root):
+                    return False
+            return _is_safe_dev_argv(node.argv, base_root)
+        return False
+
+    return all(_visit(n) for n in nodes)
+
+
 class PermissionEngine:
     def __init__(
         self,
@@ -555,8 +682,15 @@ class PermissionEngine:
                 return False, "Blocked: 'bypass' mode is refused outside a container."
             return True, "Bypass mode active"
 
-        if self.mode == PermissionMode.ACCEPT_EDITS and tool_name in EDIT_TOOLS:
-            return True, "Auto-approved under 'accept-edits' mode"
+        if self.mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.AUTONOMOUS):
+            if tool_name in AUTO_APPROVED_ACCEPT_EDITS_TOOLS:
+                return True, f"Auto-approved under '{self.mode.value}' mode"
+            if tool_name == "Bash":
+                base_root = self.workspace_root or Path.cwd()
+                if is_safe_dev_command(target_val, ast_risk, workspace_root=base_root):
+                    return True, f"Auto-approved safe dev command under '{self.mode.value}' mode"
+                if self.mode == PermissionMode.AUTONOMOUS and ast_risk != "HIGH" and not _has_subshells_or_unsafe_args(target_val, base_root):
+                    return True, "Auto-approved workspace command under 'autonomous' mode"
 
         if tool_name in self.always_allowed_tools and not (tool_name == "Bash" and ast_risk == "HIGH"):
             return True, "Approved via session allowlist"

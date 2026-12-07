@@ -115,7 +115,7 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
         else:
             console.print(
                 f"[yellow]Current mode: {permission_engine.mode.value} | "
-                f"Options: ask, accept-edits, plan, bypass[/yellow]"
+                f"Options: ask, accept-edits, autonomous, plan, bypass[/yellow]"
             )
         return True
 
