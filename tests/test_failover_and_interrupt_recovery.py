@@ -198,9 +198,11 @@ def test_accept_edits_and_autonomous_allow_safe_dev_commands(tmp_path, monkeypat
         eng = PermissionEngine(mode=mode, workspace_root=tmp_path, headless=True)
         for cmd in (
             "uv venv",
+            "uv init",
             "uv add fastapi pytest",
             "uv pip install fastapi uvicorn",
             "uv run python -m pytest -v",
+            "uv run pytest -v",
             "npm install",
             "npm run build",
             "npx tsc --noEmit",
@@ -261,9 +263,13 @@ def test_verify_project_python_m_pytest_and_pythonpath_import(tmp_path, monkeypa
 def test_agent_loop_prompt_contains_autonomous_and_webapp_blueprint():
     router = ModelRouter(models=["mock/model"])
     agent = AgentLoop(router=router)
+    assert agent.max_turns >= 35
     sys_prompt = agent.messages[0]["content"]
     assert "NEVER paste code in chat" in sys_prompt
     assert "uv venv" in sys_prompt
+    assert "touch" in sys_prompt
+    assert "BaseModel" in sys_prompt
+    assert "SQLAlchemy" in sys_prompt
     assert "Modern Web App Craftsmanship Blueprint" in sys_prompt
     assert "dark-mode" in sys_prompt
     assert "KPI" in sys_prompt

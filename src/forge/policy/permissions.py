@@ -468,7 +468,7 @@ def _is_safe_dev_argv(argv: list[str], base_root: Path) -> bool:
     if exe == "uv":
         if not args_low:
             return False
-        if args_low[0] in ("venv", "add", "sync"):
+        if args_low[0] in ("venv", "init", "add", "sync"):
             return True
         if len(args_low) >= 2 and args_low[0] == "pip" and args_low[1] in ("install", "sync"):
             return True

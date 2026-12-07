@@ -383,10 +383,10 @@ class AgentLoop:
             "6. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
             "7. After making code changes, call `VerifyProject` to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report.\n\n"
             "## Modern Web App Craftsmanship Blueprint\n"
-            "When asked to build a website or full-stack web app, always:\n"
-            "a) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
-            "b) Auto-seed realistic sample data on first startup (e.g., initial products/tasks/records in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
-            "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until 100% green."
+            "When building a website or full-stack web app, always:\n"
+            "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, and seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
+            "b) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
+            "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until all tests pass (100% green)."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"
