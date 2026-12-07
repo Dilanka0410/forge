@@ -381,12 +381,13 @@ class AgentLoop:
             "4. Always execute Python commands inside the project's virtual environment (`uv run ...` or `.venv` Python) from the workspace root, never bare global `pytest` or `python`.\n"
             "5. Never repeat the exact same failing command more than twice; inspect the full traceback and workspace environment first.\n"
             "6. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
-            "7. After making code changes, call `VerifyProject` to run build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report.\n\n"
+            "7. After every `Edit`/`Write` on code files, you MUST run `VerifyProject` to execute build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report. If `VerifyProject` or a tool output reports a `SyntaxError` or test failure, `Read` the exact failing line and fix it before finishing.\n\n"
             "## Modern Web App Craftsmanship Blueprint\n"
             "When building a website or full-stack web app, always:\n"
             "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, and seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
             "b) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
-            "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until all tests pass (100% green)."
+            "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until all tests pass (100% green).\n"
+            "d) When building a web app, after `VerifyProject` passes all tests, call `PreviewWebApp` with the server command and local URL (e.g. `http://127.0.0.1:8000`) so the finished app opens automatically in the user's browser."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"

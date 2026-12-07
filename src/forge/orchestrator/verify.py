@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,6 +77,20 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
     return commands
 
 
+def _extract_verification_output(raw_out: str, max_chars: int = 5500) -> str:
+    """Preserve full pytest ERRORS/FAILURES tracebacks when output exceeds max_chars."""
+    if len(raw_out) <= max_chars:
+        return raw_out
+    match = re.search(r"=+\s*(ERRORS|FAILURES)\s*=+", raw_out)
+    if match:
+        tb_section = raw_out[match.start():]
+        if len(tb_section) <= max_chars:
+            return tb_section
+        head_len = max_chars - 900
+        return tb_section[:head_len] + "\n...\n" + tb_section[-850:]
+    return raw_out[-max_chars:]
+
+
 def run_self_verification() -> dict:
     """FR-13: Execute build/lint/typecheck/test commands and collect git diff evidence."""
     cmds = detect_verification_commands(WORKSPACE_ROOT)
@@ -119,7 +134,7 @@ def run_self_verification() -> dict:
                 "command": item["command"],
                 "exit_code": exit_code,
                 "passed": passed,
-                "output": redact_secrets(raw_out[-3000:]),
+                "output": redact_secrets(_extract_verification_output(raw_out)),
             }
         )
 

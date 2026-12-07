@@ -1,3 +1,4 @@
+import ast
 import base64
 import hashlib
 import json
@@ -125,6 +126,28 @@ def _check_stale(p: Path, read_cache: dict[str, str] | None = None) -> dict | No
     return None
 
 
+def _check_python_syntax(p: Path, content: str, raw_path: str) -> dict | None:
+    """Run ast.parse() on modified .py files and return diagnostic details on SyntaxError."""
+    if p.suffix.lower() != ".py":
+        return None
+    try:
+        ast.parse(content, filename=str(p))
+        return None
+    except SyntaxError as e:
+        lines = content.splitlines()
+        line_no = e.lineno or 1
+        col_no = e.offset or 1
+        snippet = (e.text or (lines[line_no - 1] if 1 <= line_no <= len(lines) else "")).strip()
+        warning = f"SYNTAX ERROR in {raw_path} line {line_no} col {col_no}: {snippet} ({e.msg})"
+        return {
+            "syntax_error": True,
+            "warning": warning,
+            "line": line_no,
+            "offset": col_no,
+            "snippet": snippet,
+        }
+
+
 def write_file(
     path: str,
     content: str,
@@ -144,7 +167,10 @@ def write_file(
     cache = read_cache if read_cache is not None else _READ_HASHES
     with _READ_LOCK:
         cache[str(p)] = _file_hash(p)
-    return {"status": "ok", "path": str(p)}
+    res: dict = {"status": "ok", "path": str(p)}
+    if diag := _check_python_syntax(p, content, path):
+        res.update(diag)
+    return res
 
 
 def edit_file(
@@ -185,7 +211,10 @@ def edit_file(
     cache = read_cache if read_cache is not None else _READ_HASHES
     with _READ_LOCK:
         cache[str(p)] = _file_hash(p)
-    return {"status": "ok", "path": str(p)}
+    res: dict = {"status": "ok", "path": str(p)}
+    if diag := _check_python_syntax(p, new_text, path):
+        res.update(diag)
+    return res
 
 
 def multi_edit_file(
@@ -231,4 +260,7 @@ def multi_edit_file(
     cache = read_cache if read_cache is not None else _READ_HASHES
     with _READ_LOCK:
         cache[str(p)] = _file_hash(p)
-    return {"status": "ok", "path": str(p), "edits_applied": len(edits)}
+    res: dict = {"status": "ok", "path": str(p), "edits_applied": len(edits)}
+    if diag := _check_python_syntax(p, working_text, path):
+        res.update(diag)
+    return res

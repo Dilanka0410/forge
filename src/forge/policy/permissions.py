@@ -641,8 +641,9 @@ class PermissionEngine:
         candidates = [target_val]
         flat_cmds: list[str] = []
         ast_risk = "SAFE"
-        if tool_name == "Bash" and target_val:
-            ast_risk, _, flat_cmds = evaluate_shell_ast(target_val)
+        if tool_name in ("Bash", "PreviewWebApp") and args.get("command"):
+            cmd_str = str(args.get("command", ""))
+            ast_risk, _, flat_cmds = evaluate_shell_ast(cmd_str)
             candidates.extend(flat_cmds)
 
         # 1. Scoped Rules Evaluation: Deny ALWAYS wins > Ask > Allow
@@ -685,6 +686,11 @@ class PermissionEngine:
         if self.mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.AUTONOMOUS):
             if tool_name in AUTO_APPROVED_ACCEPT_EDITS_TOOLS:
                 return True, f"Auto-approved under '{self.mode.value}' mode"
+            if tool_name == "PreviewWebApp":
+                base_root = self.workspace_root or Path.cwd()
+                cmd_str = str(args.get("command", ""))
+                if cmd_str and ast_risk != "HIGH" and not _has_subshells_or_unsafe_args(cmd_str, base_root):
+                    return True, f"Auto-approved PreviewWebApp under '{self.mode.value}' mode"
             if tool_name == "Bash":
                 base_root = self.workspace_root or Path.cwd()
                 if is_safe_dev_command(target_val, ast_risk, workspace_root=base_root):

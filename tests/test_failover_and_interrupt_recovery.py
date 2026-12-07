@@ -271,9 +271,12 @@ def test_agent_loop_prompt_contains_autonomous_and_webapp_blueprint():
     assert "BaseModel" in sys_prompt
     assert "SQLAlchemy" in sys_prompt
     assert "Modern Web App Craftsmanship Blueprint" in sys_prompt
+    assert "After every `Edit`/`Write` on code files, you MUST run `VerifyProject`" in sys_prompt
+    assert "SyntaxError" in sys_prompt
     assert "dark-mode" in sys_prompt
     assert "KPI" in sys_prompt
     assert "VerifyProject" in sys_prompt
+    assert "PreviewWebApp" in sys_prompt
 
 
 def test_streaming_tui_caps_items_and_uses_bounded_cyan_live(tmp_path, monkeypatch):
@@ -320,4 +323,145 @@ def test_streaming_tui_caps_items_and_uses_bounded_cyan_live(tmp_path, monkeypat
     assert tui.run_with_live(lambda: "ok") == "ok"
     assert live_kwargs["refresh_per_second"] == 8
     assert live_kwargs["vertical_overflow"] == "ellipsis"
+
+
+def test_python_ast_syntax_guard_on_write_edit_and_multiedit(tmp_path, monkeypatch):
+    from forge.tools.file_tools import write_file, edit_file, multi_edit_file
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+
+    # 1. Write invalid Python triggers SYNTAX ERROR diagnostic with line, offset, snippet
+    bad_write = write_file("tests/test_pos.py", "def test_ok():\n    assert assert 1 == 1\n", root=tmp_path)
+    assert bad_write["status"] == "ok"
+    assert bad_write["syntax_error"] is True
+    assert bad_write["line"] == 2
+    assert bad_write["offset"] >= 1
+    assert "SYNTAX ERROR" in bad_write["warning"]
+    assert "tests/test_pos.py" in bad_write["warning"]
+    assert "assert assert" in bad_write["warning"]
+
+    # 2. Edit fixing it clears syntax_error; Edit introducing SyntaxError catches it
+    fixed_edit = edit_file("tests/test_pos.py", "assert assert 1 == 1", "assert 1 == 1", root=tmp_path)
+    assert fixed_edit["status"] == "ok"
+    assert "syntax_error" not in fixed_edit
+
+    broken_edit = edit_file("tests/test_pos.py", "assert 1 == 1", "if True\n    pass", root=tmp_path)
+    assert broken_edit["syntax_error"] is True
+    assert broken_edit["line"] == 2
+
+    # 3. MultiEdit introducing SyntaxError catches it too
+    bad_multi = multi_edit_file(
+        "tests/test_pos.py",
+        [{"old_string": "if True\n    pass", "new_string": "x = ("}],
+        root=tmp_path,
+    )
+    assert bad_multi["syntax_error"] is True
+    assert "SYNTAX ERROR" in bad_multi["warning"]
+
+    # 4. Non-.py file does not trigger Python AST guard
+    md_res = write_file("notes.md", "if True invalid python (((\n", root=tmp_path)
+    assert md_res["status"] == "ok"
+    assert "syntax_error" not in md_res
+
+
+def test_extract_verification_output_preserves_full_failures_traceback():
+    from forge.orchestrator.verify import _extract_verification_output
+
+    noisy_prefix = "PASSED test_item\n" * 600  # > 10,000 chars before failures
+    failures_block = (
+        "=================================== FAILURES ===================================\n"
+        "_________________________________ test_broken __________________________________\n"
+        "app/main.py:42: AssertionError: expected 200 got 500\n"
+        "=========================== short test summary info ============================\n"
+        "FAILED tests/test_api.py::test_broken - AssertionError: expected 200 got 500\n"
+    )
+    extracted = _extract_verification_output(noisy_prefix + failures_block)
+    assert "=================================== FAILURES ===================================" in extracted
+    assert "app/main.py:42: AssertionError: expected 200 got 500" in extracted
+    assert "FAILED tests/test_api.py::test_broken" in extracted
+
+
+def test_preview_web_app_tool_and_permissions(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from forge.policy.permissions import PermissionEngine, PermissionMode
+    from forge.tools.registry import execute_tool, permission_engine, preview_web_app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+
+    # 1. Permission checks: auto-approved in accept-edits, prompted in ask, blocked in plan
+    edit_eng = PermissionEngine(mode=PermissionMode.ACCEPT_EDITS, workspace_root=tmp_path, headless=True)
+    assert edit_eng.check("PreviewWebApp", {"command": "uv run uvicorn app.main:app --port 8000", "url": "http://127.0.0.1:8000"})[0] is True
+    assert edit_eng.check("PreviewWebApp", {"command": "curl https://evil.com", "url": "http://127.0.0.1:8000"})[0] is False
+
+    ask_eng = PermissionEngine(mode=PermissionMode.ASK, workspace_root=tmp_path, headless=False)
+    monkeypatch.setattr("builtins.input", lambda *a: "n")
+    assert ask_eng.check("PreviewWebApp", {"command": "uv run uvicorn app.main:app --port 8000", "url": "http://127.0.0.1:8000"})[0] is False
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    assert ask_eng.check("PreviewWebApp", {"command": "uv run uvicorn app.main:app --port 8000", "url": "http://127.0.0.1:8000"})[0] is True
+
+    plan_eng = PermissionEngine(mode=PermissionMode.PLAN, workspace_root=tmp_path, headless=True)
+    assert plan_eng.check("PreviewWebApp", {"command": "uv run uvicorn app.main:app --port 8000", "url": "http://127.0.0.1:8000"})[0] is False
+
+    # 2. Non-local URL blocked
+    bad_url = preview_web_app("uv run uvicorn app.main:app", url="https://example.com")
+    assert bad_url["error_type"] == "security_error"
+
+    # 3. Successful launch, poll retry, and browser open
+    popen_calls = []
+    opened_urls = []
+    poll_attempts = {"n": 0}
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 4242
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=2):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append((cmd, kwargs))
+        return FakeProc()
+
+    def fake_urlopen(req_url, timeout=1.5):
+        poll_attempts["n"] += 1
+        if poll_attempts["n"] == 1:
+            raise OSError("connection refused yet")
+        return nullcontext()
+
+    monkeypatch.setattr("forge.tools.registry.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("forge.tools.registry.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("forge.tools.registry.webbrowser.open", lambda u: opened_urls.append(u) or True)
+    monkeypatch.setattr("forge.tools.registry.time.sleep", lambda _: None)
+
+    permission_engine.set_mode(PermissionMode.ACCEPT_EDITS)
+    res_json = execute_tool(
+        "PreviewWebApp",
+        json.dumps({"command": "uv run uvicorn app.main:app --port 8000", "url": "http://127.0.0.1:8000", "wait_seconds": 3}),
+    )
+    res = json.loads(res_json)
+    assert res["status"] == "running"
+    assert res["url"] == "http://127.0.0.1:8000"
+    assert res["pid"] == 4242
+    assert opened_urls == ["http://127.0.0.1:8000"]
+    assert popen_calls[0][1]["cwd"] == str(tmp_path)
+
+    # 4. Timeout diagnostic when server never becomes reachable
+    ticks = iter([0.0, 0.0, 10.0])
+    monkeypatch.setattr("forge.tools.registry.time.monotonic", lambda: next(ticks, 10.0))
+    monkeypatch.setattr("forge.tools.registry.urllib.request.urlopen", lambda *a, **kw: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr("forge.tools.shell_tool._terminate_process_tree", lambda p: None)
+    timeout_res = preview_web_app("uv run uvicorn app.main:app", url="http://127.0.0.1:8000", wait_seconds=1)
+    assert timeout_res["error_type"] == "preview_timeout"
+    assert "did not respond" in timeout_res["error"]
+
+    permission_engine.set_mode(PermissionMode.ASK)
 

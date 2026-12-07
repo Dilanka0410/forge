@@ -1,7 +1,12 @@
 import json
+import os
+import subprocess
 import threading
 import time
+import urllib.request
+import webbrowser
 from typing import Callable
+from urllib.parse import urlparse
 import jsonschema
 from forge.tools.file_tools import read_file, write_file, edit_file, multi_edit_file
 from forge.tools.search_tools import glob_files, grep_search
@@ -31,6 +36,72 @@ def _parallel_worktrees_wrapper(tasks: list[dict]) -> dict:
         tasks=tasks,
         worker_fn=lambda task_description, workdir: run_subagent("implementer", task_description, workdir=workdir),
     )
+
+
+def preview_web_app(
+    command: str,
+    url: str = "http://127.0.0.1:8000",
+    wait_seconds: int = 8,
+) -> dict:
+    """Start a local web dev server in the background, poll until reachable, and open the browser."""
+    import forge.sandbox.guard as guard
+    from forge.tools.shell_tool import _normalize_windows_command, _terminate_process_tree
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
+        return {
+            "error": f"Blocked: PreviewWebApp only supports local HTTP/HTTPS URLs, got '{url}'.",
+            "error_type": "security_error",
+        }
+
+    root = guard.WORKSPACE_ROOT
+    cmd = _normalize_windows_command(command.strip(), root)
+    env = guard.build_non_interactive_env()
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f".{os.pathsep}{existing_pp}" if existing_pp else "."
+
+    popen_kwargs: dict = {
+        "shell": True,
+        "cwd": str(root),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except Exception as e:
+        return {"error": f"Failed to launch preview server: {e}", "error_type": "launch_error"}
+
+    deadline = time.monotonic() + max(1, int(wait_seconds))
+    while True:
+        if proc.poll() is not None:
+            return {
+                "error": f"Preview server exited early with code {proc.returncode} before {url} became reachable.",
+                "error_type": "server_exited",
+                "exit_code": proc.returncode,
+                "url": url,
+            }
+        try:
+            with urllib.request.urlopen(url, timeout=1.5):
+                pass
+            webbrowser.open(url)
+            return {"status": "running", "url": url, "pid": proc.pid}
+        except Exception:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+
+    _terminate_process_tree(proc)
+    return {
+        "error": f"Preview server did not respond at {url} within {wait_seconds}s.",
+        "error_type": "preview_timeout",
+        "url": url,
+    }
 
 
 BASE_TOOL_SCHEMAS = [
@@ -329,6 +400,22 @@ BASE_TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "PreviewWebApp",
+            "description": "Launch a local web dev server in the background, wait until the URL responds, and open it in the user's default browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "url": {"type": "string", "default": "http://127.0.0.1:8000"},
+                    "wait_seconds": {"type": "integer", "default": 8},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "GitCommit",
             "description": "Safely create a branch and commit changes with a descriptive message (never force-pushes).",
             "parameters": {
@@ -415,6 +502,7 @@ TOOL_MAP: dict[str, Callable] = {
     "DelegateParallel": run_parallel_subagents,
     "ParallelWorktreeEdit": _parallel_worktrees_wrapper,
     "VerifyProject": run_self_verification,
+    "PreviewWebApp": preview_web_app,
     "GitCommit": git_safe_commit,
     "Remember": remember_fact,
     "Recall": recall_facts,
