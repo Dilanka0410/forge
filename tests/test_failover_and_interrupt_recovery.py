@@ -271,7 +271,8 @@ def test_agent_loop_prompt_contains_autonomous_and_webapp_blueprint():
     assert "BaseModel" in sys_prompt
     assert "SQLAlchemy" in sys_prompt
     assert "Modern Web App Craftsmanship Blueprint" in sys_prompt
-    assert "After every `Edit`/`Write` on code files, you MUST run `VerifyProject`" in sys_prompt
+    assert "After every Edit/Write on code files, you MUST run VerifyProject" in sys_prompt
+    assert "preserve ALL existing imports" in sys_prompt
     assert "SyntaxError" in sys_prompt
     assert "dark-mode" in sys_prompt
     assert "KPI" in sys_prompt
@@ -364,6 +365,27 @@ def test_python_ast_syntax_guard_on_write_edit_and_multiedit(tmp_path, monkeypat
     assert md_res["status"] == "ok"
     assert "syntax_error" not in md_res
 
+    # 5. Static FastAPI Session without Depends() guardrail
+    bad_fastapi = write_file(
+        "app/main.py",
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/items')\ndef list_items(db: Session):\n    return []\n",
+        root=tmp_path,
+    )
+    assert bad_fastapi["status"] == "ok"
+    assert "FASTAPI_WARNING" in bad_fastapi["fastapi_warning"]
+    assert "Depends(get_db)" in bad_fastapi["warning"]
+
+    from forge.tools.file_tools import read_file
+    read_file("app/main.py", root=tmp_path)
+    good_fastapi = edit_file(
+        "app/main.py",
+        "def list_items(db: Session):",
+        "def list_items(db: Session = Depends(get_db)):",
+        root=tmp_path,
+    )
+    assert good_fastapi["status"] == "ok"
+    assert "fastapi_warning" not in good_fastapi
+
 
 def test_extract_verification_output_preserves_full_failures_traceback():
     from forge.orchestrator.verify import _extract_verification_output
@@ -437,6 +459,9 @@ def test_preview_web_app_tool_and_permissions(tmp_path, monkeypatch):
             raise OSError("connection refused yet")
         return nullcontext()
 
+    # 3. Successful launch, stale-port cleanup, poll retry, and browser open
+    port_killed = []
+    monkeypatch.setattr("forge.tools.registry._terminate_listener_on_port", lambda port: port_killed.append(port))
     monkeypatch.setattr("forge.tools.registry.subprocess.Popen", fake_popen)
     monkeypatch.setattr("forge.tools.registry.urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr("forge.tools.registry.webbrowser.open", lambda u: opened_urls.append(u) or True)
@@ -451,6 +476,7 @@ def test_preview_web_app_tool_and_permissions(tmp_path, monkeypatch):
     assert res["status"] == "running"
     assert res["url"] == "http://127.0.0.1:8000"
     assert res["pid"] == 4242
+    assert port_killed == [8000]
     assert opened_urls == ["http://127.0.0.1:8000"]
     assert popen_calls[0][1]["cwd"] == str(tmp_path)
 
@@ -484,23 +510,28 @@ def test_concise_verify_output_and_duplicate_read_output_guard(tmp_path, monkeyp
     schema_names = {s["function"]["name"] for s in get_all_tool_schemas()}
     assert "PreviewWebApp" in schema_names
 
-    # 3. Consecutive duplicate ReadOutput is blocked; non-consecutive succeeds
+    # 3. Never allow ReadOutput more than once for the same output_id
+    from forge.tools.registry import _SEEN_READ_OUTPUT_IDS
+    _SEEN_READ_OUTPUT_IDS.clear()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("forge.context.loader.OUTPUT_ARCHIVE_DIR", tmp_path / ".forge" / "outputs")
     (tmp_path / ".forge" / "outputs").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".forge" / "outputs" / "out_abc.txt").write_text("hello output", encoding="utf-8")
+    (tmp_path / ".forge" / "outputs" / "out_def.txt").write_text("second output", encoding="utf-8")
 
-    # Reset any prior ReadOutput state by running TodoRead first
-    execute_tool("TodoRead", "{}")
     first = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
     assert first["content"] == "hello output"
 
     dup = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
+    assert dup["error"] == "LOOP_BREAKER_TRIGGERED"
     assert dup["error_type"] == "duplicate_read_output"
 
     execute_tool("TodoRead", "{}")
-    after_other = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
-    assert after_other["content"] == "hello output"
+    still_blocked = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
+    assert still_blocked["error"] == "LOOP_BREAKER_TRIGGERED"
+
+    different_id = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_def"})))
+    assert different_id["content"] == "second output"
 
 
 def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path, monkeypatch):
@@ -510,6 +541,7 @@ def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path,
     monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
     monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
     monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+    monkeypatch.setattr("forge.orchestrator.loop.time.sleep", lambda _: None)
 
     # Verify FastAPI Depends(get_db) + warning rule in prompt
     router = ModelRouter(models=["mock/model"])
@@ -518,7 +550,6 @@ def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path,
     assert "db: Session = Depends(get_db)" in sys_prompt
     assert "deprecation warnings" in sys_prompt
 
-    # 1. Repeated Edit non_unique_match on same file with different old_string triggers LOOP DETECTED
     def make_tc(tc_id, name, args_dict):
         return SimpleNamespace(
             choices=[
@@ -544,47 +575,55 @@ def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path,
             usage=SimpleNamespace(total_tokens=20),
         )
 
+    # 1. Hard Dispatch Guard: 2 Edit non_unique_match failures on same file block 3rd Edit call
     step_calls = {"n": 0}
+    exec_calls = {"n": 0}
     seen_tools_arg = []
 
     def fake_chat_edit_loop(msgs, tools=None, **kwargs):
         seen_tools_arg.append([t["function"]["name"] for t in (tools or [])])
         step_calls["n"] += 1
-        if step_calls["n"] == 1:
-            return make_tc("e1", "Edit", {"path": "app.py", "old_string": "x = 1", "new_string": "x = 2"})
-        if step_calls["n"] == 2:
-            return make_tc("e2", "Edit", {"path": "app.py", "old_string": "x = 1\n", "new_string": "x = 2\n"})
+        if step_calls["n"] <= 3:
+            return make_tc(f"e{step_calls['n']}", "Edit", {"path": "app.py", "old_string": f"x = {step_calls['n']}", "new_string": "y = 1"})
         return _mock_text_response("Used Write instead")
 
+    def fake_exec_edit(name, args, cancel_event=None):
+        exec_calls["n"] += 1
+        return json.dumps({"error": "non unique", "error_type": "non_unique_match"})
+
     monkeypatch.setattr(router, "chat", fake_chat_edit_loop)
-    monkeypatch.setattr(
-        "forge.orchestrator.loop.execute_tool",
-        lambda name, args, cancel_event=None: json.dumps({"error": "non unique", "error_type": "non_unique_match"}),
-    )
+    monkeypatch.setattr("forge.orchestrator.loop.execute_tool", fake_exec_edit)
 
     loop1 = AgentLoop(router=router, auto_verify=False)
     assert loop1.run_turn("Fix app.py") == "Used Write instead"
     assert "PreviewWebApp" in seen_tools_arg[0]
-    assert any("LOOP DETECTED: Stop repeating Edit" in str(m.get("content", "")) for m in loop1.messages)
+    assert exec_calls["n"] == 2  # 3rd Edit was blocked by Hard Dispatch Guard
+    breaker_msgs = [m for m in loop1.messages if m.get("role") == "tool" and "LOOP_BREAKER_TRIGGERED" in str(m.get("content", ""))]
+    assert len(breaker_msgs) == 1
+    assert "Stop repeating Edit on app.py" in breaker_msgs[0]["content"]
 
-    # 2. Same tool called 3 times in a row with identical args triggers LOOP DETECTED
+    # 2. Hard Dispatch Guard: 3rd consecutive identical (tool_name, serialized_args) call is blocked
     step_calls["n"] = 0
+    exec_calls["n"] = 0
 
     def fake_chat_repeat_read(msgs, tools=None, **kwargs):
         step_calls["n"] += 1
         if step_calls["n"] <= 3:
-            return make_tc(f"r{step_calls['n']}", "ReadOutput", {"output_id": "out_1"})
+            return make_tc(f"r{step_calls['n']}", "Read", {"path": "app.py"})
         return _mock_text_response("Proceeded to VerifyProject")
 
     monkeypatch.setattr(router, "chat", fake_chat_repeat_read)
     monkeypatch.setattr(
         "forge.orchestrator.loop.execute_tool",
-        lambda name, args, cancel_event=None: json.dumps({"content": "chunk"}),
+        lambda name, args, cancel_event=None: (exec_calls.__setitem__("n", exec_calls["n"] + 1) or json.dumps({"content": "1: x"})),
     )
 
     loop2 = AgentLoop(router=router, auto_verify=False)
-    assert loop2.run_turn("Read output") == "Proceeded to VerifyProject"
-    assert any("LOOP DETECTED: Stop repeating ReadOutput" in str(m.get("content", "")) for m in loop2.messages)
+    assert loop2.run_turn("Read app") == "Proceeded to VerifyProject"
+    assert exec_calls["n"] == 2  # 3rd identical Read blocked before execution
+    breaker_msgs2 = [m for m in loop2.messages if m.get("role") == "tool" and "LOOP_BREAKER_TRIGGERED" in str(m.get("content", ""))]
+    assert len(breaker_msgs2) == 1
+    assert "Stop repeating Read on app.py" in breaker_msgs2[0]["content"]
 
 
 def test_router_rate_limit_exponential_backoff_and_retry_after(monkeypatch):
@@ -603,10 +642,11 @@ def test_router_rate_limit_exponential_backoff_and_retry_after(monkeypatch):
             )
         if attempts["n"] == 2:
             exc = litellm.RateLimitError(
-                message="Rate limit reached. Please try again in 6.5s.",
+                message="429 rate limit",
                 llm_provider="openai",
                 model="openai/gpt-4o-mini",
             )
+            exc.response = SimpleNamespace(headers={"Retry-After": "6.5"})
             raise exc
         if attempts["n"] == 3:
             raise litellm.RateLimitError(
@@ -625,7 +665,9 @@ def test_router_rate_limit_exponential_backoff_and_retry_after(monkeypatch):
     resp = router.chat([{"role": "user", "content": "hi"}])
     assert resp.choices[0].message.content == "Recovered after RateLimitError"
     assert attempts["n"] == 4
-    assert sleeps == [4.0, 6.5, 15.0]
+    assert 4.0 <= sleeps[0] <= 4.5
+    assert sleeps[1] == 6.5
+    assert 16.0 <= sleeps[2] <= 16.5
 
 
 def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
@@ -638,22 +680,32 @@ def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
     monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
     monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
 
-    # 1. Direct pruning unit check: keeps 4 newest in full, prunes older >250 chars
-    msgs = [{"role": "system", "content": "sys"}]
+    # 1. Sliding-window pruning unit check: keeps 4 newest in full, prunes older >200 chars
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": f"tc_{i}", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+                for i in range(6)
+            ],
+        },
+    ]
     for i in range(6):
         msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": f"tool_{i}_" + ("x" * 500)})
 
-    pruned_count = prune_old_tool_outputs(msgs, keep_recent=4, max_chars=250)
+    pruned_count = prune_old_tool_outputs(msgs, keep_recent=4, max_chars=200)
     assert pruned_count == 2
-    assert "[truncated older tool output]" in msgs[1]["content"]
-    assert len(msgs[1]["content"]) <= 250
-    assert "[truncated older tool output]" in msgs[2]["content"]
-    assert len(msgs[2]["content"]) <= 250
-    for idx in range(3, 7):
-        assert "[truncated older tool output]" not in msgs[idx]["content"]
+    assert "[pruned earlier Read output]" in msgs[2]["content"]
+    assert len(msgs[2]["content"]) <= 200
+    assert "[pruned earlier Read output]" in msgs[3]["content"]
+    assert len(msgs[3]["content"]) <= 200
+    for idx in range(4, 8):
+        assert "[pruned earlier" not in msgs[idx]["content"]
         assert len(msgs[idx]["content"]) > 500
 
-    # 2. AgentLoop runs prune_old_tool_outputs and 0.8s pacing on multi-step turns
+    # 2. AgentLoop runs prune_old_tool_outputs and 0.6s pacing on multi-step turns
     router = ModelRouter(models=["mock/model"])
     sleeps: list[float] = []
     monkeypatch.setattr("forge.orchestrator.loop.time.sleep", lambda s: sleeps.append(s))
@@ -696,8 +748,8 @@ def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
         loop.messages.append({"role": "tool", "tool_call_id": f"old_{i}", "content": f"old_{i}_" + ("y" * 400)})
 
     assert loop.run_turn("Proceed") == "Done after pruning"
-    assert 0.8 in sleeps
-    pruned_in_step2 = [m for m in seen_msgs_step2 if m.get("role") == "tool" and "[truncated older tool output]" in str(m.get("content", ""))]
+    assert 0.6 in sleeps
+    pruned_in_step2 = [m for m in seen_msgs_step2 if m.get("role") == "tool" and "[pruned earlier " in str(m.get("content", ""))]
     assert len(pruned_in_step2) == 1
     assert pruned_in_step2[0]["tool_call_id"] == "old_0"
 

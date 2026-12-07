@@ -12,7 +12,7 @@ from forge.context.loader import PromptCacheTracker, count_exact_tokens
 _STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
 _STANDARD_TOOL_CALL_KEYS = {"id", "type", "function"}
 _STANDARD_FUNCTION_KEYS = {"name", "arguments"}
-RATE_LIMIT_BACKOFF_SCHEDULE = (4.0, 8.0, 15.0, 30.0)
+RATE_LIMIT_BACKOFF_SCHEDULE = (4.0, 8.0, 16.0, 32.0)
 
 
 class BudgetExceededError(Exception):
@@ -208,16 +208,23 @@ class ModelRouter:
                 except Exception as e:
                     last_error = e
                     short_err = str(e).splitlines()[0][:120]
-                    print(f"  [Router] {model} retry {attempt + 1}/{self.max_retries} ({short_err})")
                     if not _is_retryable_error(e):
+                        print(f"  [Router] {model} non-retryable error ({short_err}); failing over")
                         break  # Fail over immediately on non-retryable error
                     if attempt + 1 < self.max_retries:
-                        if _is_rate_limit_error(e):
+                        if _is_rate_limit_error(e) or getattr(e, "status_code", None) == 503:
                             hint = _parse_retry_after_seconds(e)
                             sched = RATE_LIMIT_BACKOFF_SCHEDULE[min(attempt, len(RATE_LIMIT_BACKOFF_SCHEDULE) - 1)]
-                            delay = hint if hint is not None else sched
+                            delay = hint if hint is not None else round(sched + random.uniform(0, 0.5), 2)
+                            print(
+                                f"  [Router] {model} rate-limited/transient error; retrying in {delay:.1f}s "
+                                f"(attempt {attempt + 1}/{self.max_retries})..."
+                            )
                         else:
                             delay = (1.5 ** attempt) + random.uniform(0, 0.3)
+                            print(f"  [Router] {model} retry {attempt + 1}/{self.max_retries} in {delay:.1f}s ({short_err})")
                         time.sleep(delay)
+                    else:
+                        print(f"  [Router] {model} exhausted {self.max_retries} attempt(s) ({short_err})")
 
         raise RuntimeError(f"All providers failed. Last error: {last_error}")

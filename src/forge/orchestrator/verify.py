@@ -77,8 +77,8 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
     return commands
 
 
-def _extract_verification_output(raw_out: str, max_chars: int = 5500) -> str:
-    """Preserve full pytest ERRORS/FAILURES tracebacks when output exceeds max_chars."""
+def _extract_verification_output(raw_out: str, max_chars: int = 3500) -> str:
+    """Preserve full pytest ERRORS/FAILURES tracebacks and summary line when output exceeds max_chars."""
     if len(raw_out) <= max_chars:
         return raw_out
     match = re.search(r"=+\s*(ERRORS|FAILURES)\s*=+", raw_out)
@@ -86,13 +86,13 @@ def _extract_verification_output(raw_out: str, max_chars: int = 5500) -> str:
         tb_section = raw_out[match.start():]
         if len(tb_section) <= max_chars:
             return tb_section
-        head_len = max_chars - 900
-        return tb_section[:head_len] + "\n...\n" + tb_section[-850:]
+        head_len = max(500, max_chars - 600)
+        return tb_section[:head_len] + "\n...\n" + tb_section[-550:]
     return raw_out[-max_chars:]
 
 
-def _format_verification_output(raw_out: str, passed: bool, max_chars: int = 4500) -> str:
-    """Return concise pytest summary when passing, or FAILURES/ERRORS sections when failing."""
+def _format_verification_output(raw_out: str, passed: bool, max_chars: int = 3500) -> str:
+    """Return concise pytest summary when passing, or FAILURES/ERRORS + summary up to 3500 chars when failing."""
     if passed:
         summary_matches = re.findall(r"=+\s*([0-9]+\s+passed[^\n=]*?)\s*=+", raw_out)
         if summary_matches:

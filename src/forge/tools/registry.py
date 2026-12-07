@@ -1,5 +1,8 @@
 import json
 import os
+import shutil
+import signal
+import socket
 import subprocess
 import threading
 import time
@@ -38,10 +41,71 @@ def _parallel_worktrees_wrapper(tasks: list[dict]) -> dict:
     )
 
 
+def _terminate_listener_on_port(port: int) -> None:
+    """Terminate any stale local process listening on `port` before starting a new preview server."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            pass
+    except OSError:
+        return
+
+    my_pid = os.getpid()
+    killed = False
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            pids: set[int] = set()
+            port_tok = f":{port}"
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[1].endswith(port_tok) and parts[3].upper() == "LISTENING":
+                    if parts[4].isdigit():
+                        pid = int(parts[4])
+                        if pid > 0 and pid != my_pid:
+                            pids.add(pid)
+            for pid in pids:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=5,
+                )
+                killed = True
+        except Exception:
+            pass
+    else:
+        try:
+            lsof_bin = shutil.which("lsof")
+            if lsof_bin:
+                res = subprocess.run(
+                    [lsof_bin, "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                for tok in res.stdout.split():
+                    if tok.isdigit():
+                        pid = int(tok)
+                        if pid > 0 and pid != my_pid:
+                            os.kill(pid, signal.SIGTERM)
+                            killed = True
+        except Exception:
+            pass
+    if killed:
+        time.sleep(0.3)
+
+
 def preview_web_app(
     command: str,
     url: str = "http://127.0.0.1:8000",
-    wait_seconds: int = 8,
+    wait_seconds: int = 10,
 ) -> dict:
     """Start a local web dev server in the background, poll until reachable, and open the browser."""
     import forge.sandbox.guard as guard
@@ -54,6 +118,9 @@ def preview_web_app(
             "error": f"Blocked: PreviewWebApp only supports local HTTP/HTTPS URLs, got '{url}'.",
             "error_type": "security_error",
         }
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 8000)
+    _terminate_listener_on_port(port)
 
     root = guard.WORKSPACE_ROOT
     cmd = _normalize_windows_command(command.strip(), root)
@@ -87,10 +154,13 @@ def preview_web_app(
                 "url": url,
             }
         try:
-            with urllib.request.urlopen(url, timeout=1.5):
-                pass
-            webbrowser.open(url)
-            return {"status": "running", "url": url, "pid": proc.pid}
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status is None or (200 <= int(status) < 400):
+                    webbrowser.open(url)
+                    return {"status": "running", "url": url, "pid": proc.pid}
         except Exception:
             if time.monotonic() >= deadline:
                 break
@@ -407,7 +477,7 @@ BASE_TOOL_SCHEMAS = [
                 "properties": {
                     "command": {"type": "string"},
                     "url": {"type": "string", "default": "http://127.0.0.1:8000"},
-                    "wait_seconds": {"type": "integer", "default": 8},
+                    "wait_seconds": {"type": "integer", "default": 10},
                 },
                 "required": ["command"],
             },
@@ -519,7 +589,7 @@ _SCHEMA_INDEX: dict[str, dict] = {
     s["function"]["name"]: s["function"]["parameters"] for s in BASE_TOOL_SCHEMAS
 }
 _READ_OUTPUT_LOCK = threading.Lock()
-_LAST_READ_OUTPUT_KEY: str | None = None
+_SEEN_READ_OUTPUT_IDS: set[str] = set()
 
 
 def validate_tool_args(name: str, args: dict) -> str | None:
@@ -561,30 +631,21 @@ def execute_tool(
     if val_err := validate_tool_args(name, args):
         return json.dumps({"error": val_err, "error_type": "schema_validation_error"})
 
-    global _LAST_READ_OUTPUT_KEY
-    with _READ_OUTPUT_LOCK:
-        if name == "ReadOutput":
-            ro_key = json.dumps(
-                {
-                    "output_id": args.get("output_id"),
-                    "start_char": args.get("start_char", 0),
-                    "length": args.get("length", 8000),
-                },
-                sort_keys=True,
-            )
-            if _LAST_READ_OUTPUT_KEY == ro_key:
+    if name == "ReadOutput":
+        oid = str(args.get("output_id") or "").strip()
+        with _READ_OUTPUT_LOCK:
+            if oid in _SEEN_READ_OUTPUT_IDS:
                 return json.dumps(
                     {
-                        "error": (
-                            "Blocked: Consecutive duplicate ReadOutput call with identical arguments. "
-                            "Proceed to the next required step instead of re-reading the same output."
-                        ),
+                        "error": "LOOP_BREAKER_TRIGGERED",
                         "error_type": "duplicate_read_output",
+                        "directive": (
+                            f"Stop repeating ReadOutput on {oid}. "
+                            "Proceed immediately to the next step."
+                        ),
                     }
                 )
-            _LAST_READ_OUTPUT_KEY = ro_key
-        else:
-            _LAST_READ_OUTPUT_KEY = None
+            _SEEN_READ_OUTPUT_IDS.add(oid)
 
     # 1. Permission Engine Check (applies to built-in AND mcp__server__tool)
     if name not in AUTO_SAFE_TOOLS:

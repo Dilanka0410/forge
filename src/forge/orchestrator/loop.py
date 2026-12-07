@@ -132,17 +132,28 @@ def _extract_error_type(result_str: str) -> str | None:
     return None
 
 
-def prune_old_tool_outputs(messages: list[dict], keep_recent: int = 4, max_chars: int = 250) -> int:
-    """Prune tool result messages older than the most recent `keep_recent` down to <= max_chars."""
+def prune_old_tool_outputs(messages: list[dict], keep_recent: int = 4, max_chars: int = 200) -> int:
+    """Keep only the most recent `keep_recent` tool outputs in full; compress older ones to <= 200 chars."""
     tool_indices = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool"]
     if len(tool_indices) <= keep_recent:
         return 0
-    suffix = " ... [truncated older tool output]"
-    keep_len = max(0, max_chars - len(suffix))
+
+    tc_id_to_name: dict[str, str] = {}
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict) and tc.get("id"):
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict) and fn.get("name"):
+                        tc_id_to_name[str(tc["id"])] = str(fn["name"])
+
     pruned = 0
     for idx in tool_indices[:-keep_recent]:
         content = str(messages[idx].get("content") or "")
-        if len(content) > max_chars and "[truncated older tool output]" not in content:
+        if len(content) > max_chars and "[pruned earlier " not in content:
+            tname = tc_id_to_name.get(str(messages[idx].get("tool_call_id") or ""), "tool")
+            suffix = f" ... [pruned earlier {tname} output]"
+            keep_len = max(0, max_chars - len(suffix))
             messages[idx] = {**messages[idx], "content": f"{content[:keep_len].rstrip()}{suffix}"}
             pruned += 1
     return pruned
@@ -247,7 +258,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         t0 = time.perf_counter()
 
         # Prune older tool outputs before token checks & LLM call to prevent TPM spikes
-        prune_old_tool_outputs(self.agent.messages, keep_recent=4, max_chars=250)
+        prune_old_tool_outputs(self.agent.messages, keep_recent=4, max_chars=200)
 
         # Mid-turn auto-compaction check (FR-08)
         if should_auto_compact(self.agent.messages):
@@ -256,7 +267,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
             append_transcript("compaction", {"message_count": len(self.agent.messages)})
 
         if self.state.step > 1 and not self.esc.interrupted.is_set():
-            time.sleep(0.8)
+            time.sleep(0.6)
 
         import inspect
         schemas = get_all_tool_schemas()
@@ -297,7 +308,31 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 pending = []
                 for tc in msg.tool_calls:
                     call_key = _normalize_tool_call_key(tc.function.name, tc.function.arguments)
-                    if self.state.failure_streaks.get(call_key, 0) >= 2:
+                    key_arg = _extract_key_arg(tc.function.arguments)
+                    is_non_unique_loop = (
+                        tc.function.name in ("Edit", "MultiEdit")
+                        and self.state.error_streaks.get(f"{tc.function.name}:{key_arg}:non_unique_match", 0) >= 2
+                    )
+                    is_identical_loop = (
+                        call_key == self.state.last_call_key and self.state.identical_call_streak >= 2
+                    )
+                    if is_non_unique_loop or (
+                        is_identical_loop
+                        and (tc.function.name == "ReadOutput" or self.state.failure_streaks.get(call_key, 0) < 2)
+                    ):
+                        blocked_msg = json.dumps(
+                            {
+                                "error": "LOOP_BREAKER_TRIGGERED",
+                                "error_type": "loop_breaker",
+                                "directive": (
+                                    f"Stop repeating {tc.function.name} on {key_arg}. "
+                                    "If editing failed, Read the file once and use `Write` to output the complete file "
+                                    "while preserving all existing functions/routes. Otherwise proceed immediately to the next step."
+                                ),
+                            }
+                        )
+                        pending.append((tc, call_key, key_arg, None, blocked_msg))
+                    elif self.state.failure_streaks.get(call_key, 0) >= 2:
                         blocked_msg = json.dumps(
                             {
                                 "error": (
@@ -309,14 +344,18 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 "blocked_tool": tc.function.name,
                             }
                         )
-                        pending.append((tc, call_key, None, blocked_msg))
+                        pending.append((tc, call_key, key_arg, None, blocked_msg))
                     else:
+                        if call_key == self.state.last_call_key:
+                            self.state.identical_call_streak += 1
+                        else:
+                            self.state.last_call_key = call_key
+                            self.state.identical_call_streak = 1
                         fut = pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted)
-                        pending.append((tc, call_key, fut, None))
+                        pending.append((tc, call_key, key_arg, fut, None))
 
-                loop_directives: list[str] = []
                 try:
-                    for tc, call_key, future, precomputed in pending:
+                    for tc, call_key, key_arg, future, precomputed in pending:
                         with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
                             result = precomputed if precomputed is not None else future.result()
 
@@ -325,6 +364,15 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 self.state.failure_streaks[call_key] = self.state.failure_streaks.get(call_key, 0) + 1
                             else:
                                 self.state.failure_streaks.pop(call_key, None)
+
+                            err_type = _extract_error_type(result)
+                            err_prefix = f"{tc.function.name}:{key_arg}:"
+                            for existing_k in [k for k in self.state.error_streaks if k.startswith(err_prefix)]:
+                                if not err_type or existing_k != f"{err_prefix}{err_type}":
+                                    self.state.error_streaks.pop(existing_k, None)
+                            if err_type:
+                                err_key = f"{err_prefix}{err_type}"
+                                self.state.error_streaks[err_key] = self.state.error_streaks.get(err_key, 0) + 1
 
                         if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
                             self.agent.needs_verification = True
@@ -341,47 +389,12 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 "content": result,
                             }
                         )
-
-                        if call_key == self.state.last_call_key:
-                            self.state.identical_call_streak += 1
-                        else:
-                            self.state.last_call_key = call_key
-                            self.state.identical_call_streak = 1
-
-                        key_arg = _extract_key_arg(tc.function.arguments)
-                        err_type = _extract_error_type(result)
-                        err_prefix = f"{tc.function.name}:{key_arg}:"
-                        for existing_k in [k for k in self.state.error_streaks if k.startswith(err_prefix)]:
-                            if not err_type or existing_k != f"{err_prefix}{err_type}":
-                                self.state.error_streaks.pop(existing_k, None)
-
-                        triggered_loop = False
-                        if err_type:
-                            err_key = f"{err_prefix}{err_type}"
-                            self.state.error_streaks[err_key] = self.state.error_streaks.get(err_key, 0) + 1
-                            if self.state.error_streaks[err_key] >= 2:
-                                triggered_loop = True
-                                self.state.error_streaks.pop(err_key, None)
-
-                        identical_threshold = 2 if tc.function.name == "ReadOutput" else 3
-                        if self.state.identical_call_streak >= identical_threshold:
-                            triggered_loop = True
-                            self.state.identical_call_streak = 0
-
-                        if triggered_loop:
-                            loop_directives.append(
-                                f"LOOP DETECTED: Stop repeating {tc.function.name}. Use `Write` to overwrite the whole file cleanly "
-                                "or proceed immediately to the next required step (`VerifyProject` / `PreviewWebApp`)."
-                            )
                 except InterruptedError:
                     recover_dangling_tool_calls(self.agent.messages)
                     self.agent._persist_mid_turn()
                     self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
                     self.state.done = True
                     return
-
-                for directive in loop_directives:
-                    self.agent.messages.append({"role": "user", "content": directive})
 
             # Crash-safe atomic persistence after every tool batch (FR-10)
             self.agent._persist_mid_turn()
@@ -464,17 +477,17 @@ class AgentLoop:
             "Follow strict software-engineering discipline:\n"
             "1. Bootstrap & install dependencies first (`uv init`/`uv add` or `uv venv` + `uv pip install` for Python, `npm install` for Node) before writing feature modules.\n"
             "2. NEVER paste code in chat telling the user to create files manually, and NEVER ask the user to manually install packages or run tests. Always write files via `Write`/`MultiEdit`, create `.venv` and install all required dependencies (`uv venv` + `uv pip install ...` or `npm install`), and run `VerifyProject` until all tests pass.\n"
-            "3. Always `Read` a file before calling `Edit`, `MultiEdit`, or `Write`, and batch multiple changes in the same file into a single `MultiEdit` call.\n"
+            "3. Always `Read` an existing file before modifying it (`Edit`, `MultiEdit`, or `Write`). When using `Write` on an existing file, preserve ALL existing imports, database models, and API routes unless explicitly asked to delete them; batch multiple edits to the same file into a single `MultiEdit` call.\n"
             "4. Always execute Python commands inside the project's virtual environment (`uv run ...` or `.venv` Python) from the workspace root, never bare global `pytest` or `python`.\n"
             "5. Never repeat the exact same failing command more than twice; inspect the full traceback and workspace environment first.\n"
             "6. Delegate test creation and iterative test fixing to the `Tester` subagent (`Delegate(role_type='tester', ...)`) until all tests pass.\n"
-            "7. After every `Edit`/`Write` on code files, you MUST run `VerifyProject` to execute build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report. If `VerifyProject` or a tool output reports a `SyntaxError` or test failure, `Read` the exact failing line and fix it before finishing.\n\n"
+            "7. After modifying code files, run `VerifyProject` (`After every Edit/Write on code files, you MUST run VerifyProject`). If `VerifyProject` or a tool output reports a failure or `SyntaxError`, `Read` and fix the exact reported line and re-run `VerifyProject`. Once `VerifyProject` passes all tests, NEVER waste turns fixing third-party library deprecation warnings (such as Pydantic V2 or Starlette warnings).\n\n"
             "## Modern Web App Craftsmanship Blueprint\n"
             "When building a website or full-stack web app, always:\n"
-            "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, always inject SQLAlchemy sessions using `db: Session = Depends(get_db)` (never bare `db: Session`), seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened, and never waste turns fixing third-party deprecation warnings once `VerifyProject` passes.\n"
+            "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, always inject SQLAlchemy sessions using `db: Session = Depends(get_db)` (never bare `db: Session`), and seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
             "b) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
             "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until all tests pass (100% green).\n"
-            "d) When building a web app, after `VerifyProject` passes all tests, call `PreviewWebApp` with the server command and local URL (e.g. `http://127.0.0.1:8000`) so the finished app opens automatically in the user's browser."
+            "d) For web applications, as soon as `VerifyProject` passes, immediately call `PreviewWebApp` with the server command and local URL (e.g. `http://127.0.0.1:8000`) to start the server and open the URL in the browser, then summarize the completed work."
         )
         if project_context:
             base_prompt += f"\n\n## Project Memory (FORGE.md)\n{project_context}"

@@ -126,13 +126,61 @@ def _check_stale(p: Path, read_cache: dict[str, str] | None = None) -> dict | No
     return None
 
 
+def _has_depends_call(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            fn = child.func
+            if (isinstance(fn, ast.Name) and fn.id == "Depends") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "Depends"
+            ):
+                return True
+    return False
+
+
+def _is_session_annotation(ann: ast.AST | None) -> bool:
+    if isinstance(ann, ast.Name):
+        return ann.id == "Session"
+    if isinstance(ann, ast.Attribute):
+        return ann.attr == "Session"
+    return False
+
+
+def _check_fastapi_session_guard(tree: ast.AST, content: str) -> str | None:
+    """Detect FastAPI route parameters typed as Session without Depends(...)."""
+    if "@app.get" not in content and "@app.post" not in content and "@router." not in content and "@app." not in content:
+        return None
+    route_methods = {"get", "post", "put", "delete", "patch", "options", "head"}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_route = any(
+            isinstance(dec, ast.Call)
+            and isinstance(dec.func, ast.Attribute)
+            and dec.func.attr in route_methods
+            for dec in node.decorator_list
+        )
+        if not is_route:
+            continue
+        pos_args = list(node.args.args)
+        pos_defaults: list[ast.AST | None] = [None] * (len(pos_args) - len(node.args.defaults)) + list(node.args.defaults)
+        all_pairs = list(zip(pos_args, pos_defaults)) + list(zip(node.args.kwonlyargs, node.args.kw_defaults))
+        for arg, default_node in all_pairs:
+            if _is_session_annotation(arg.annotation) and not _has_depends_call(default_node):
+                return (
+                    "FASTAPI_WARNING: SQLAlchemy Session parameter detected without '= Depends(get_db)'. "
+                    "Fix this to avoid FastAPIError at runtime."
+                )
+    return None
+
+
 def _check_python_syntax(p: Path, content: str, raw_path: str) -> dict | None:
-    """Run ast.parse() on modified .py files and return diagnostic details on SyntaxError."""
+    """Run ast.parse() and static FastAPI sanity checks on modified .py files."""
     if p.suffix.lower() != ".py":
         return None
     try:
-        ast.parse(content, filename=str(p))
-        return None
+        tree = ast.parse(content, filename=str(p))
     except SyntaxError as e:
         lines = content.splitlines()
         line_no = e.lineno or 1
@@ -146,6 +194,9 @@ def _check_python_syntax(p: Path, content: str, raw_path: str) -> dict | None:
             "offset": col_no,
             "snippet": snippet,
         }
+    if fastapi_warn := _check_fastapi_session_guard(tree, content):
+        return {"fastapi_warning": fastapi_warn, "warning": fastapi_warn}
+    return None
 
 
 def write_file(
