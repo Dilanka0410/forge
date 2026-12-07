@@ -132,6 +132,22 @@ def _extract_error_type(result_str: str) -> str | None:
     return None
 
 
+def prune_old_tool_outputs(messages: list[dict], keep_recent: int = 4, max_chars: int = 250) -> int:
+    """Prune tool result messages older than the most recent `keep_recent` down to <= max_chars."""
+    tool_indices = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent:
+        return 0
+    suffix = " ... [truncated older tool output]"
+    keep_len = max(0, max_chars - len(suffix))
+    pruned = 0
+    for idx in tool_indices[:-keep_recent]:
+        content = str(messages[idx].get("content") or "")
+        if len(content) > max_chars and "[truncated older tool output]" not in content:
+            messages[idx] = {**messages[idx], "content": f"{content[:keep_len].rstrip()}{suffix}"}
+            pruned += 1
+    return pruned
+
+
 def recover_dangling_tool_calls(messages: list[dict]) -> bool:
     """Ensure every assistant tool_calls message is followed by matching tool responses."""
     repaired: list[dict] = []
@@ -230,11 +246,17 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         self.state.step += 1
         t0 = time.perf_counter()
 
+        # Prune older tool outputs before token checks & LLM call to prevent TPM spikes
+        prune_old_tool_outputs(self.agent.messages, keep_recent=4, max_chars=250)
+
         # Mid-turn auto-compaction check (FR-08)
         if should_auto_compact(self.agent.messages):
             self.agent.messages = compact_messages(self.agent.messages, self.agent.router)
             self.agent._emit_event("compaction", {"message_count": len(self.agent.messages)})
             append_transcript("compaction", {"message_count": len(self.agent.messages)})
+
+        if self.state.step > 1 and not self.esc.interrupted.is_set():
+            time.sleep(0.8)
 
         import inspect
         schemas = get_all_tool_schemas()
@@ -341,7 +363,8 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 triggered_loop = True
                                 self.state.error_streaks.pop(err_key, None)
 
-                        if self.state.identical_call_streak >= 3:
+                        identical_threshold = 2 if tc.function.name == "ReadOutput" else 3
+                        if self.state.identical_call_streak >= identical_threshold:
                             triggered_loop = True
                             self.state.identical_call_streak = 0
 

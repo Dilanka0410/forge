@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -11,13 +12,53 @@ from forge.context.loader import PromptCacheTracker, count_exact_tokens
 _STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
 _STANDARD_TOOL_CALL_KEYS = {"id", "type", "function"}
 _STANDARD_FUNCTION_KEYS = {"name", "arguments"}
+RATE_LIMIT_BACKOFF_SCHEDULE = (4.0, 8.0, 15.0, 30.0)
 
 
 class BudgetExceededError(Exception):
     pass
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True for LiteLLM RateLimitError or HTTP 429 rate-limit exceptions."""
+    if type(exc).__name__ == "RateLimitError":
+        return True
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    msg = str(exc).lower()
+    return "429" in msg or "rate limit" in msg or "ratelimit" in msg or "too many requests" in msg
+
+
+def _parse_retry_after_seconds(exc: Exception) -> float | None:
+    """Extract retry-after duration (in seconds) from HTTP headers or error text."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        raw_hdr = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_hdr is not None:
+            try:
+                return max(0.1, min(60.0, float(str(raw_hdr).strip())))
+            except ValueError:
+                pass
+
+    msg = str(exc)
+    m = re.search(
+        r"(?:retry[- ]after[:=\s]+|try again in\s+)(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?",
+        msg,
+        re.IGNORECASE,
+    )
+    if m:
+        val = float(m.group(1))
+        unit = (m.group(2) or "s").lower()
+        if unit == "ms":
+            val /= 1000.0
+        return max(0.1, min(60.0, val))
+    return None
+
+
 def _is_retryable_error(exc: Exception) -> bool:
+    if _is_rate_limit_error(exc):
+        return True
     msg = str(exc).lower()
     status = getattr(exc, "status_code", None)
     if status in (429, 500, 502, 503, 504):
@@ -32,7 +73,7 @@ class ModelRouter:
         self,
         models: list[str],
         budget_cap_usd: float = 0.60,
-        max_retries: int = 2,
+        max_retries: int = 4,
         role_models: dict[str, str] | None = None,
     ):
         self.models = models
@@ -171,6 +212,12 @@ class ModelRouter:
                     if not _is_retryable_error(e):
                         break  # Fail over immediately on non-retryable error
                     if attempt + 1 < self.max_retries:
-                        time.sleep((1.5 ** attempt) + random.uniform(0, 0.3))
+                        if _is_rate_limit_error(e):
+                            hint = _parse_retry_after_seconds(e)
+                            sched = RATE_LIMIT_BACKOFF_SCHEDULE[min(attempt, len(RATE_LIMIT_BACKOFF_SCHEDULE) - 1)]
+                            delay = hint if hint is not None else sched
+                        else:
+                            delay = (1.5 ** attempt) + random.uniform(0, 0.3)
+                        time.sleep(delay)
 
         raise RuntimeError(f"All providers failed. Last error: {last_error}")

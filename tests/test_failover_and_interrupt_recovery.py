@@ -587,3 +587,119 @@ def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path,
     assert any("LOOP DETECTED: Stop repeating ReadOutput" in str(m.get("content", "")) for m in loop2.messages)
 
 
+def test_router_rate_limit_exponential_backoff_and_retry_after(monkeypatch):
+    import litellm
+
+    sleeps: list[float] = []
+    attempts = {"n": 0}
+
+    def fake_completion(**kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise litellm.RateLimitError(
+                message="429 TPM exceeded",
+                llm_provider="openai",
+                model="openai/gpt-4o-mini",
+            )
+        if attempts["n"] == 2:
+            exc = litellm.RateLimitError(
+                message="Rate limit reached. Please try again in 6.5s.",
+                llm_provider="openai",
+                model="openai/gpt-4o-mini",
+            )
+            raise exc
+        if attempts["n"] == 3:
+            raise litellm.RateLimitError(
+                message="429 RPM",
+                llm_provider="openai",
+                model="openai/gpt-4o-mini",
+            )
+        return _mock_text_response("Recovered after RateLimitError")
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.001)
+    monkeypatch.setattr("forge.orchestrator.router.time.sleep", lambda s: sleeps.append(s))
+
+    router = ModelRouter(models=["openai/gpt-4o-mini"])
+    assert router.max_retries == 4
+    resp = router.chat([{"role": "user", "content": "hi"}])
+    assert resp.choices[0].message.content == "Recovered after RateLimitError"
+    assert attempts["n"] == 4
+    assert sleeps == [4.0, 6.5, 15.0]
+
+
+def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
+    from forge.orchestrator.loop import prune_old_tool_outputs
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+
+    # 1. Direct pruning unit check: keeps 4 newest in full, prunes older >250 chars
+    msgs = [{"role": "system", "content": "sys"}]
+    for i in range(6):
+        msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": f"tool_{i}_" + ("x" * 500)})
+
+    pruned_count = prune_old_tool_outputs(msgs, keep_recent=4, max_chars=250)
+    assert pruned_count == 2
+    assert "[truncated older tool output]" in msgs[1]["content"]
+    assert len(msgs[1]["content"]) <= 250
+    assert "[truncated older tool output]" in msgs[2]["content"]
+    assert len(msgs[2]["content"]) <= 250
+    for idx in range(3, 7):
+        assert "[truncated older tool output]" not in msgs[idx]["content"]
+        assert len(msgs[idx]["content"]) > 500
+
+    # 2. AgentLoop runs prune_old_tool_outputs and 0.8s pacing on multi-step turns
+    router = ModelRouter(models=["mock/model"])
+    sleeps: list[float] = []
+    monkeypatch.setattr("forge.orchestrator.loop.time.sleep", lambda s: sleeps.append(s))
+
+    step = {"n": 0}
+    seen_msgs_step2: list[dict] = []
+
+    def fake_chat(call_msgs, tools=None, **kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="",
+                            tool_calls=[
+                                SimpleNamespace(id="new_tc", function=SimpleNamespace(name="TodoRead", arguments="{}"))
+                            ],
+                            model_dump=lambda: {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "new_tc", "type": "function", "function": {"name": "TodoRead", "arguments": "{}"}}
+                                ],
+                            },
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(total_tokens=10),
+            )
+        seen_msgs_step2.extend(call_msgs)
+        return _mock_text_response("Done after pruning")
+
+    monkeypatch.setattr(router, "chat", fake_chat)
+    monkeypatch.setattr("forge.orchestrator.loop.execute_tool", lambda *a, **kw: json.dumps({"ok": True}))
+
+    loop = AgentLoop(router=router, auto_verify=False)
+    # Pre-seed 4 old oversized tool outputs so step 2 has 5 total (>4)
+    for i in range(4):
+        loop.messages.append({"role": "tool", "tool_call_id": f"old_{i}", "content": f"old_{i}_" + ("y" * 400)})
+
+    assert loop.run_turn("Proceed") == "Done after pruning"
+    assert 0.8 in sleeps
+    pruned_in_step2 = [m for m in seen_msgs_step2 if m.get("role") == "tool" and "[truncated older tool output]" in str(m.get("content", ""))]
+    assert len(pruned_in_step2) == 1
+    assert pruned_in_step2[0]["tool_call_id"] == "old_0"
+
+
+
