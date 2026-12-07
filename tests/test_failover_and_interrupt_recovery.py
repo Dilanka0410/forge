@@ -754,4 +754,129 @@ def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
     assert pruned_in_step2[0]["tool_call_id"] == "old_0"
 
 
+def test_tui_descriptive_labels_live_progress_todos_and_completion_banner(tmp_path, monkeypatch):
+    from io import StringIO
+    from rich.console import Console
+    from forge.interface.tui import StreamingTUI, format_tool_label
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+    monkeypatch.setattr("forge.tools.web_and_todo_tools.TODO_FILE", tmp_path / "missing_todos.json")
+
+    # 1. Descriptive tool label formatting
+    assert format_tool_label("Write", '{"path": "app/main.py"}') == "Write(app/main.py)"
+    assert format_tool_label("Edit", '{"path": "tests/test_pos.py"}') == "Edit(tests/test_pos.py)"
+    assert format_tool_label("Bash", '{"command": "uv run pytest -q"}') == "Bash(uv run pytest -q)"
+    long_bash = format_tool_label("Bash", {"command": "echo " + ("a" * 80)})
+    assert long_bash.startswith("Bash(") and len(long_bash) <= 61 and "..." in long_bash
+    assert format_tool_label("VerifyProject", "{}") == "VerifyProject"
+    assert format_tool_label("PreviewWebApp", '{"url": "http://127.0.0.1:8000"}') == "PreviewWebApp(http://127.0.0.1:8000)"
+
+    # 2. Live progress header, real-time tokens/cost, tool output preview, dynamic todos, and completion panel
+    buf = StringIO()
+    bell_calls = {"n": 0}
+    console = Console(file=buf, width=120, height=30, force_terminal=False)
+    monkeypatch.setattr(console, "bell", lambda: bell_calls.__setitem__("n", bell_calls["n"] + 1))
+
+    tui = StreamingTUI(console=console)
+    rendered_panels = []
+
+    class FakeLive:
+        def __init__(self, renderable, *args, **kwargs):
+            rendered_panels.append(renderable)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def update(self, renderable):
+            rendered_panels.append(renderable)
+
+    monkeypatch.setattr("forge.interface.tui.Live", FakeLive)
+
+    def simulated_turn():
+        tui.on_event("step_start", {"step": 1, "max_steps": 40, "tokens": 0, "cost_usd": 0.0})
+        tui.on_event("llm_usage", {"step": 1, "max_steps": 40, "tokens": 320, "cost_usd": 0.00125})
+        tui.on_event("tool_call", {"tool": "Write", "arguments": '{"path": "app/main.py"}'})
+        tui.on_event(
+            "tool_result",
+            {
+                "tool": "Write",
+                "arguments": '{"path": "app/main.py"}',
+                "result_preview": '{"status": "ok", "path": "app/main.py"}',
+                "tokens": 320,
+                "cost_usd": 0.00125,
+            },
+        )
+        tui.on_event("step_start", {"step": 2, "max_steps": 40, "tokens": 320, "cost_usd": 0.00125})
+        tui.on_event("tool_call", {"tool": "VerifyProject", "arguments": "{}"})
+        tui.on_event(
+            "tool_result",
+            {
+                "tool": "VerifyProject",
+                "arguments": "{}",
+                "result_preview": '{"status": "green", "all_passed": true, "results": [{"output": "2 passed in 1.10s"}]}',
+                "tokens": 640,
+                "cost_usd": 0.0025,
+            },
+        )
+        tui.on_event("tool_call", {"tool": "PreviewWebApp", "arguments": '{"url": "http://127.0.0.1:8000"}'})
+        tui.on_event(
+            "tool_result",
+            {
+                "tool": "PreviewWebApp",
+                "arguments": '{"url": "http://127.0.0.1:8000"}',
+                "result_preview": '{"status": "running", "url": "http://127.0.0.1:8000", "pid": 99}',
+            },
+        )
+        tui.on_event(
+            "turn_complete",
+            {
+                "steps": 2,
+                "max_steps": 40,
+                "tokens": 640,
+                "cost_usd": 0.0025,
+                "files": ["app/main.py"],
+                "preview_url": "http://127.0.0.1:8000",
+            },
+        )
+        return "All done"
+
+    assert tui.run_with_live(simulated_turn) == "All done"
+
+    # Verify live panels had step header, descriptive labels, live preview, and real-time tokens
+    panel_texts = ["\n".join(str(r) for r in p.renderable.renderables) for p in rendered_panels]
+    assert any("Step 2/40" in txt and "Phase: Verifying" in txt for txt in panel_texts)
+    assert any("✔ Write(app/main.py)" in txt for txt in panel_texts)
+    assert any("2 passed in 1.10s" in txt for txt in panel_texts)
+    assert any("Server running at http://127.0.0.1:8000" in txt for txt in panel_texts)
+    assert any("Tokens: 640 | Cost: $0.00250" in str(p.subtitle) for p in rendered_panels)
+
+    # Verify bell + completion summary panel printed after Live exited
+    assert bell_calls["n"] == 1
+    out_text = buf.getvalue()
+    assert "FORGE Task Completed" in out_text
+    assert "Steps: 2/40" in out_text
+    assert "app/main.py" in out_text
+    assert "http://127.0.0.1:8000" in out_text
+
+    # 3. Verify AgentTurnFlow sets suppress_flow_events=True and emits turn_complete without CrewAI banners
+    router = ModelRouter(models=["mock/model"])
+    monkeypatch.setattr(router, "chat", lambda msgs, tools=None, **kw: _mock_text_response("Clean finish"))
+    seen_events = []
+    loop = AgentLoop(router=router, auto_verify=False, on_event=lambda et, pl: seen_events.append((et, pl)))
+    assert loop.run_turn("Ping") == "Clean finish"
+    event_types = [et for et, _ in seen_events]
+    assert "step_start" in event_types
+    assert "llm_usage" in event_types
+    assert "turn_complete" in event_types
+
+
+
 

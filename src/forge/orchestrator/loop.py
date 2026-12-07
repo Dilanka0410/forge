@@ -217,6 +217,8 @@ class TurnFlowState(BaseModel):
     error_streaks: dict[str, int] = {}
     last_call_key: str = ""
     identical_call_streak: int = 0
+    touched_files: list[str] = []
+    preview_url: str = ""
 
 
 class AgentTurnFlow(Flow[TurnFlowState]):
@@ -224,6 +226,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
     def __init__(self, agent_loop: "AgentLoop", esc_monitor: EscInterruptMonitor):
         super().__init__()
+        object.__setattr__(self, "suppress_flow_events", True)
         self.agent = agent_loop
         self.esc = esc_monitor
 
@@ -235,6 +238,8 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         self.state.error_streaks = {}
         self.state.last_call_key = ""
         self.state.identical_call_streak = 0
+        self.state.touched_files = []
+        self.state.preview_url = ""
 
     @flow_router(begin_turn)
     def route_next(self):
@@ -256,6 +261,16 @@ class AgentTurnFlow(Flow[TurnFlowState]):
     def execute_step(self):
         self.state.step += 1
         t0 = time.perf_counter()
+
+        self.agent._emit_event(
+            "step_start",
+            {
+                "step": self.state.step,
+                "max_steps": self.agent.max_turns,
+                "tokens": self.agent.router.total_tokens,
+                "cost_usd": self.agent.router.total_cost_usd,
+            },
+        )
 
         # Prune older tool outputs before token checks & LLM call to prevent TPM spikes
         prune_old_tool_outputs(self.agent.messages, keep_recent=4, max_chars=200)
@@ -288,6 +303,15 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
         msg = response.choices[0].message
         emit_span("llm_turn", {"step": self.state.step, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)})
+        self.agent._emit_event(
+            "llm_usage",
+            {
+                "step": self.state.step,
+                "max_steps": self.agent.max_turns,
+                "tokens": self.agent.router.total_tokens,
+                "cost_usd": self.agent.router.total_cost_usd,
+            },
+        )
 
         if self.esc.interrupted.is_set():
             recover_dangling_tool_calls(self.agent.messages)
@@ -376,12 +400,32 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
                         if tc.function.name in MUTATING_TOOLS and '"error"' not in result[:120]:
                             self.agent.needs_verification = True
+                            if key_arg and key_arg not in self.state.touched_files:
+                                self.state.touched_files.append(key_arg)
                         elif tc.function.name == "VerifyProject":
                             self.agent.needs_verification = False
+                        elif tc.function.name == "PreviewWebApp" and '"error"' not in result[:120]:
+                            try:
+                                prev_data = json.loads(result)
+                                if isinstance(prev_data, dict) and prev_data.get("url"):
+                                    self.state.preview_url = str(prev_data["url"])
+                            except Exception:
+                                pass
 
                         emit_span("tool_call", {"tool": tc.function.name, "call_id": tc.id})
                         append_transcript("tool_call", {"tool": tc.function.name, "arguments": tc.function.arguments, "result_preview": result[:400]})
-                        self.agent._emit_event("tool_result", {"tool": tc.function.name, "result_preview": result[:400]})
+                        self.agent._emit_event(
+                            "tool_result",
+                            {
+                                "tool": tc.function.name,
+                                "arguments": tc.function.arguments,
+                                "result_preview": result[:400],
+                                "step": self.state.step,
+                                "max_steps": self.agent.max_turns,
+                                "tokens": self.agent.router.total_tokens,
+                                "cost_usd": self.agent.router.total_cost_usd,
+                            },
+                        )
                         self.agent.messages.append(
                             {
                                 "role": "tool",
@@ -444,6 +488,17 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
     @listen("finish")
     def complete_turn(self):
+        self.agent._emit_event(
+            "turn_complete",
+            {
+                "steps": self.state.step,
+                "max_steps": self.agent.max_turns,
+                "tokens": self.agent.router.total_tokens,
+                "cost_usd": self.agent.router.total_cost_usd,
+                "files": list(self.state.touched_files),
+                "preview_url": self.state.preview_url,
+            },
+        )
         return self.state.final_reply
 
 
