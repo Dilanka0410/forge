@@ -91,6 +91,19 @@ def _extract_verification_output(raw_out: str, max_chars: int = 5500) -> str:
     return raw_out[-max_chars:]
 
 
+def _format_verification_output(raw_out: str, passed: bool, max_chars: int = 4500) -> str:
+    """Return concise pytest summary when passing, or FAILURES/ERRORS sections when failing."""
+    if passed:
+        summary_matches = re.findall(r"=+\s*([0-9]+\s+passed[^\n=]*?)\s*=+", raw_out)
+        if summary_matches:
+            return summary_matches[-1].strip()
+        plain_matches = re.findall(r"(\d+\s+passed(?:\s+in\s+[\d.]+s)?)", raw_out)
+        if plain_matches:
+            return plain_matches[-1].strip()
+        return raw_out[-400:].strip()
+    return _extract_verification_output(raw_out, max_chars=max_chars)
+
+
 def run_self_verification() -> dict:
     """FR-13: Execute build/lint/typecheck/test commands and collect git diff evidence."""
     cmds = detect_verification_commands(WORKSPACE_ROOT)
@@ -134,7 +147,7 @@ def run_self_verification() -> dict:
                 "command": item["command"],
                 "exit_code": exit_code,
                 "passed": passed,
-                "output": redact_secrets(_extract_verification_output(raw_out)),
+                "output": redact_secrets(_format_verification_output(raw_out, passed=passed)),
             }
         )
 

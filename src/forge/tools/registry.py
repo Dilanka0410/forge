@@ -518,6 +518,8 @@ AUTO_SAFE_TOOLS = {
 _SCHEMA_INDEX: dict[str, dict] = {
     s["function"]["name"]: s["function"]["parameters"] for s in BASE_TOOL_SCHEMAS
 }
+_READ_OUTPUT_LOCK = threading.Lock()
+_LAST_READ_OUTPUT_KEY: str | None = None
 
 
 def validate_tool_args(name: str, args: dict) -> str | None:
@@ -558,6 +560,31 @@ def execute_tool(
 
     if val_err := validate_tool_args(name, args):
         return json.dumps({"error": val_err, "error_type": "schema_validation_error"})
+
+    global _LAST_READ_OUTPUT_KEY
+    with _READ_OUTPUT_LOCK:
+        if name == "ReadOutput":
+            ro_key = json.dumps(
+                {
+                    "output_id": args.get("output_id"),
+                    "start_char": args.get("start_char", 0),
+                    "length": args.get("length", 8000),
+                },
+                sort_keys=True,
+            )
+            if _LAST_READ_OUTPUT_KEY == ro_key:
+                return json.dumps(
+                    {
+                        "error": (
+                            "Blocked: Consecutive duplicate ReadOutput call with identical arguments. "
+                            "Proceed to the next required step instead of re-reading the same output."
+                        ),
+                        "error_type": "duplicate_read_output",
+                    }
+                )
+            _LAST_READ_OUTPUT_KEY = ro_key
+        else:
+            _LAST_READ_OUTPUT_KEY = None
 
     # 1. Permission Engine Check (applies to built-in AND mcp__server__tool)
     if name not in AUTO_SAFE_TOOLS:

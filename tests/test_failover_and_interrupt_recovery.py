@@ -465,3 +465,125 @@ def test_preview_web_app_tool_and_permissions(tmp_path, monkeypatch):
 
     permission_engine.set_mode(PermissionMode.ASK)
 
+
+def test_concise_verify_output_and_duplicate_read_output_guard(tmp_path, monkeypatch):
+    from forge.orchestrator.verify import _format_verification_output
+    from forge.tools.registry import execute_tool, get_all_tool_schemas
+
+    # 1. Passing pytest output returns concise summary only
+    passing_raw = "collected 2 items\ntests/test_a.py::test_1 PASSED\ntests/test_a.py::test_2 PASSED\n==== 2 passed in 1.10s ====\n"
+    assert _format_verification_output(passing_raw, passed=True) == "2 passed in 1.10s"
+
+    # Failing output strips passing prefix and keeps FAILURES
+    failing_raw = ("tests/test_a.py::test_ok PASSED\n" * 400) + "=== FAILURES ===\nAssertionError on line 10\n=== 1 failed in 0.5s ==="
+    formatted_fail = _format_verification_output(failing_raw, passed=False)
+    assert formatted_fail.startswith("=== FAILURES ===")
+    assert "AssertionError on line 10" in formatted_fail
+
+    # 2. PreviewWebApp is registered in active tool schemas
+    schema_names = {s["function"]["name"] for s in get_all_tool_schemas()}
+    assert "PreviewWebApp" in schema_names
+
+    # 3. Consecutive duplicate ReadOutput is blocked; non-consecutive succeeds
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.context.loader.OUTPUT_ARCHIVE_DIR", tmp_path / ".forge" / "outputs")
+    (tmp_path / ".forge" / "outputs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".forge" / "outputs" / "out_abc.txt").write_text("hello output", encoding="utf-8")
+
+    # Reset any prior ReadOutput state by running TodoRead first
+    execute_tool("TodoRead", "{}")
+    first = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
+    assert first["content"] == "hello output"
+
+    dup = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
+    assert dup["error_type"] == "duplicate_read_output"
+
+    execute_tool("TodoRead", "{}")
+    after_other = json.loads(execute_tool("ReadOutput", json.dumps({"output_id": "out_abc"})))
+    assert after_other["content"] == "hello output"
+
+
+def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+
+    # Verify FastAPI Depends(get_db) + warning rule in prompt
+    router = ModelRouter(models=["mock/model"])
+    prompt_check = AgentLoop(router=router, auto_verify=False)
+    sys_prompt = prompt_check.messages[0]["content"]
+    assert "db: Session = Depends(get_db)" in sys_prompt
+    assert "deprecation warnings" in sys_prompt
+
+    # 1. Repeated Edit non_unique_match on same file with different old_string triggers LOOP DETECTED
+    def make_tc(tc_id, name, args_dict):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="",
+                        tool_calls=[
+                            SimpleNamespace(
+                                id=tc_id,
+                                function=SimpleNamespace(name=name, arguments=json.dumps(args_dict)),
+                            )
+                        ],
+                        model_dump=lambda: {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": tc_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args_dict)}}
+                            ],
+                        },
+                    )
+                )
+            ],
+            usage=SimpleNamespace(total_tokens=20),
+        )
+
+    step_calls = {"n": 0}
+    seen_tools_arg = []
+
+    def fake_chat_edit_loop(msgs, tools=None, **kwargs):
+        seen_tools_arg.append([t["function"]["name"] for t in (tools or [])])
+        step_calls["n"] += 1
+        if step_calls["n"] == 1:
+            return make_tc("e1", "Edit", {"path": "app.py", "old_string": "x = 1", "new_string": "x = 2"})
+        if step_calls["n"] == 2:
+            return make_tc("e2", "Edit", {"path": "app.py", "old_string": "x = 1\n", "new_string": "x = 2\n"})
+        return _mock_text_response("Used Write instead")
+
+    monkeypatch.setattr(router, "chat", fake_chat_edit_loop)
+    monkeypatch.setattr(
+        "forge.orchestrator.loop.execute_tool",
+        lambda name, args, cancel_event=None: json.dumps({"error": "non unique", "error_type": "non_unique_match"}),
+    )
+
+    loop1 = AgentLoop(router=router, auto_verify=False)
+    assert loop1.run_turn("Fix app.py") == "Used Write instead"
+    assert "PreviewWebApp" in seen_tools_arg[0]
+    assert any("LOOP DETECTED: Stop repeating Edit" in str(m.get("content", "")) for m in loop1.messages)
+
+    # 2. Same tool called 3 times in a row with identical args triggers LOOP DETECTED
+    step_calls["n"] = 0
+
+    def fake_chat_repeat_read(msgs, tools=None, **kwargs):
+        step_calls["n"] += 1
+        if step_calls["n"] <= 3:
+            return make_tc(f"r{step_calls['n']}", "ReadOutput", {"output_id": "out_1"})
+        return _mock_text_response("Proceeded to VerifyProject")
+
+    monkeypatch.setattr(router, "chat", fake_chat_repeat_read)
+    monkeypatch.setattr(
+        "forge.orchestrator.loop.execute_tool",
+        lambda name, args, cancel_event=None: json.dumps({"content": "chunk"}),
+    )
+
+    loop2 = AgentLoop(router=router, auto_verify=False)
+    assert loop2.run_turn("Read output") == "Proceeded to VerifyProject"
+    assert any("LOOP DETECTED: Stop repeating ReadOutput" in str(m.get("content", "")) for m in loop2.messages)
+
+

@@ -109,6 +109,29 @@ def _is_tool_result_failure(result_str: str) -> bool:
     return '"error"' in result_str[:120]
 
 
+def _extract_key_arg(raw_args: str) -> str:
+    """Extract primary target argument (path, output_id, command, url) for loop detection."""
+    try:
+        parsed = json.loads(raw_args) if raw_args else {}
+        if isinstance(parsed, dict):
+            for key in ("path", "output_id", "command", "url", "pattern"):
+                if key in parsed and parsed[key] is not None:
+                    return str(parsed[key])
+    except Exception:
+        pass
+    return (raw_args or "").strip()
+
+
+def _extract_error_type(result_str: str) -> str | None:
+    try:
+        data = json.loads(result_str)
+        if isinstance(data, dict) and data.get("error"):
+            return str(data.get("error_type") or "error")
+    except Exception:
+        pass
+    return None
+
+
 def recover_dangling_tool_calls(messages: list[dict]) -> bool:
     """Ensure every assistant tool_calls message is followed by matching tool responses."""
     repaired: list[dict] = []
@@ -164,6 +187,9 @@ class TurnFlowState(BaseModel):
     done: bool = False
     final_reply: str = ""
     failure_streaks: dict[str, int] = {}
+    error_streaks: dict[str, int] = {}
+    last_call_key: str = ""
+    identical_call_streak: int = 0
 
 
 class AgentTurnFlow(Flow[TurnFlowState]):
@@ -179,6 +205,9 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         self.state.step = 0
         self.state.done = False
         self.state.failure_streaks = {}
+        self.state.error_streaks = {}
+        self.state.last_call_key = ""
+        self.state.identical_call_streak = 0
 
     @flow_router(begin_turn)
     def route_next(self):
@@ -263,6 +292,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                         fut = pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted)
                         pending.append((tc, call_key, fut, None))
 
+                loop_directives: list[str] = []
                 try:
                     for tc, call_key, future, precomputed in pending:
                         with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
@@ -289,12 +319,46 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 "content": result,
                             }
                         )
+
+                        if call_key == self.state.last_call_key:
+                            self.state.identical_call_streak += 1
+                        else:
+                            self.state.last_call_key = call_key
+                            self.state.identical_call_streak = 1
+
+                        key_arg = _extract_key_arg(tc.function.arguments)
+                        err_type = _extract_error_type(result)
+                        err_prefix = f"{tc.function.name}:{key_arg}:"
+                        for existing_k in [k for k in self.state.error_streaks if k.startswith(err_prefix)]:
+                            if not err_type or existing_k != f"{err_prefix}{err_type}":
+                                self.state.error_streaks.pop(existing_k, None)
+
+                        triggered_loop = False
+                        if err_type:
+                            err_key = f"{err_prefix}{err_type}"
+                            self.state.error_streaks[err_key] = self.state.error_streaks.get(err_key, 0) + 1
+                            if self.state.error_streaks[err_key] >= 2:
+                                triggered_loop = True
+                                self.state.error_streaks.pop(err_key, None)
+
+                        if self.state.identical_call_streak >= 3:
+                            triggered_loop = True
+                            self.state.identical_call_streak = 0
+
+                        if triggered_loop:
+                            loop_directives.append(
+                                f"LOOP DETECTED: Stop repeating {tc.function.name}. Use `Write` to overwrite the whole file cleanly "
+                                "or proceed immediately to the next required step (`VerifyProject` / `PreviewWebApp`)."
+                            )
                 except InterruptedError:
                     recover_dangling_tool_calls(self.agent.messages)
                     self.agent._persist_mid_turn()
                     self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
                     self.state.done = True
                     return
+
+                for directive in loop_directives:
+                    self.agent.messages.append({"role": "user", "content": directive})
 
             # Crash-safe atomic persistence after every tool batch (FR-10)
             self.agent._persist_mid_turn()
@@ -384,7 +448,7 @@ class AgentLoop:
             "7. After every `Edit`/`Write` on code files, you MUST run `VerifyProject` to execute build/lint/typecheck/test suites and quote exact command output and diff evidence in your final report. If `VerifyProject` or a tool output reports a `SyntaxError` or test failure, `Read` the exact failing line and fix it before finishing.\n\n"
             "## Modern Web App Craftsmanship Blueprint\n"
             "When building a website or full-stack web app, always:\n"
-            "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, and seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened.\n"
+            "a) Write all files directly using `Write` (never use Bash `touch`/`mkdir`), initialize `.venv` and install all dependencies with `uv pip install` (never tell the user to install manually), use Pydantic `BaseModel` schemas (never SQLAlchemy ORM classes) as FastAPI response types, always inject SQLAlchemy sessions using `db: Session = Depends(get_db)` (never bare `db: Session`), seed initial sample records on startup (in SQLite or `localStorage`) so the app immediately looks rich and interactive when opened, and never waste turns fixing third-party deprecation warnings once `VerifyProject` passes.\n"
             "b) Use clean modern dark-mode CSS Grid/Flexbox layouts, clear form labels, top KPI summary bars, responsive cards, and zero broken or unfiltered default dropdowns.\n"
             "c) Write comprehensive API/unit tests covering CRUD, edge cases, and `/` HTML serving, then run `VerifyProject` until all tests pass (100% green).\n"
             "d) When building a web app, after `VerifyProject` passes all tests, call `PreviewWebApp` with the server command and local URL (e.g. `http://127.0.0.1:8000`) so the finished app opens automatically in the user's browser."
