@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 from forge.sandbox.guard import redact_structure
 from forge.context.loader import PromptCacheTracker, count_exact_tokens
+from forge.config import get_configured_fallback_models
 
 
 _STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
@@ -77,6 +78,7 @@ class ModelRouter:
         role_models: dict[str, str] | None = None,
     ):
         self.models = models
+        self.active_model = models[0] if models else ""
         self.budget_cap_usd = budget_cap_usd
         self.max_retries = max_retries
         self.role_models = role_models or self._load_role_models()
@@ -158,10 +160,14 @@ class ModelRouter:
 
         safe_messages = self._sanitize_messages(messages)
         chosen = preferred_model or (self.get_model_for_role(role) if role else None)
-        candidate_models = [chosen] + [m for m in self.models if m != chosen] if chosen else self.models
+        base_candidates = [chosen] + [m for m in self.models if m != chosen] if chosen else list(self.models)
+        candidate_models = list(dict.fromkeys(base_candidates))
         last_error = None
 
-        for model in candidate_models:
+        idx = 0
+        while idx < len(candidate_models):
+            model = candidate_models[idx]
+            self.active_model = model
             for attempt in range(self.max_retries):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Cancelled via Esc before LLM request.")
@@ -226,5 +232,15 @@ class ModelRouter:
                         time.sleep(delay)
                     else:
                         print(f"  [Router] {model} exhausted {self.max_retries} attempt(s) ({short_err})")
+
+            if last_error is not None and _is_rate_limit_error(last_error):
+                for fb_model in get_configured_fallback_models(exclude=candidate_models):
+                    candidate_models.append(fb_model)
+                if idx + 1 < len(candidate_models):
+                    next_model = candidate_models[idx + 1]
+                    src_label = "primary model" if idx == 0 else model
+                    print(f"  [Router] Rate limit on {src_label}; failing over to {next_model}")
+
+            idx += 1
 
         raise RuntimeError(f"All providers failed. Last error: {last_error}")

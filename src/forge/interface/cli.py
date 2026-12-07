@@ -1,5 +1,14 @@
-from dotenv import load_dotenv
-load_dotenv()
+from forge.config import (
+    get_configured_providers,
+    get_startup_models,
+    has_any_api_key,
+    load_forge_env,
+    mask_api_key,
+    set_active_model,
+    set_provider_api_key,
+)
+
+load_forge_env()
 
 import json
 import sys
@@ -104,6 +113,46 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
             console.print_json(json.dumps(res))
         return True
 
+    if cmd == "/key" or cmd.startswith("/key "):
+        parts = cmd.split(maxsplit=2)
+        if len(parts) == 1 or (len(parts) == 2 and parts[1].lower() == "status"):
+            active = getattr(router, "active_model", None) or (router.models[0] if router.models else "none")
+            console.print(f"[cyan]Active Model: {active}[/cyan]")
+            for info in get_configured_providers():
+                status_str = info["masked"] if info["configured"] else "(not set)"
+                console.print(f"  - {info['provider']} ({info['env_var']}): {status_str}")
+            console.print("  - ollama (local): no key required (use '/model ollama' or '/model ollama/<name>')")
+            return True
+        if len(parts) == 3:
+            try:
+                env_var, default_model, saved_path = set_provider_api_key(parts[1], parts[2])
+                active = set_active_model(router, default_model, env_path=saved_path)
+                console.print(
+                    f"[green]Saved {env_var} ({mask_api_key(parts[2])}) to {saved_path}. "
+                    f"Active model switched to: {active}[/green]"
+                )
+            except ValueError as e:
+                console.print(f"[red]{e}[/red]")
+            return True
+        console.print("[yellow]Usage: /key <provider> <api_key> | /key status[/yellow]")
+        return True
+
+    if cmd == "/model" or cmd.startswith("/model "):
+        parts = cmd.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            try:
+                active = set_active_model(router, parts[1].strip())
+                console.print(f"[green]Active model switched to: {active}[/green]")
+            except ValueError as e:
+                console.print(f"[red]{e}[/red]")
+        else:
+            active = getattr(router, "active_model", None) or (router.models[0] if router.models else "none")
+            console.print(
+                f"[cyan]Active model: {active} | "
+                f"Aliases: gemini, openai, groq, anthropic, ollama[/cyan]"
+            )
+        return True
+
     if cmd.startswith("/mode"):
         parts = cmd.split()
         if len(parts) == 2 and parts[1] in [m.value for m in PermissionMode]:
@@ -151,7 +200,7 @@ def main(
     run_hooks("SessionStart", {"headless": headless, "resume": resume, "jsonrpc": jsonrpc})
     stream_json = output_format.lower() == "stream-json"
 
-    router = ModelRouter(models=DEFAULT_MODELS, budget_cap_usd=0.60)
+    router = ModelRouter(models=get_startup_models(DEFAULT_MODELS), budget_cap_usd=0.60)
     agent = AgentLoop(router=router, stream_json=stream_json)
 
     if resume:
@@ -230,17 +279,24 @@ def main(
         if handle_slash_command(prompt.strip(), router, agent):
             return
 
-    tui = StreamingTUI(console=console, refresh_hz=8) if (sys.stdout.isatty() and not stream_json) else None
+    tui = (
+        StreamingTUI(console=console, refresh_hz=8, active_model=getattr(router, "active_model", router.models[0]))
+        if (sys.stdout.isatty() and not stream_json)
+        else None
+    )
     if tui is not None:
         agent.on_event = tui.on_event
 
     console.print(
         "[bold green]FORGE Interactive Mode[/bold green] "
-        "(Commands: '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
+        "(Commands: '/key', '/model', '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
     )
+    if not has_any_api_key():
+        console.print("[yellow]No API key found. Run '/key gemini <YOUR_KEY>' or '/key openai <YOUR_KEY>' to get started.[/yellow]")
 
     def _exec_turn(p_text: str) -> str:
         if tui is not None:
+            tui.set_active_model(getattr(router, "active_model", router.models[0] if router.models else ""))
             return tui.run_with_live(lambda: agent.run_turn(p_text))
         return agent.run_turn(p_text)
 

@@ -269,6 +269,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 "max_steps": self.agent.max_turns,
                 "tokens": self.agent.router.total_tokens,
                 "cost_usd": self.agent.router.total_cost_usd,
+                "model": getattr(self.agent.router, "active_model", "") or (self.agent.router.models[0] if self.agent.router.models else ""),
             },
         )
 
@@ -310,6 +311,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 "max_steps": self.agent.max_turns,
                 "tokens": self.agent.router.total_tokens,
                 "cost_usd": self.agent.router.total_cost_usd,
+                "model": getattr(self.agent.router, "active_model", "") or (self.agent.router.models[0] if self.agent.router.models else ""),
             },
         )
 
@@ -495,6 +497,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 "max_steps": self.agent.max_turns,
                 "tokens": self.agent.router.total_tokens,
                 "cost_usd": self.agent.router.total_cost_usd,
+                "model": getattr(self.agent.router, "active_model", "") or (self.agent.router.models[0] if self.agent.router.models else ""),
                 "files": list(self.state.touched_files),
                 "preview_url": self.state.preview_url,
             },

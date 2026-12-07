@@ -110,10 +110,18 @@ def _suppress_crewai_flow_console():
                 pass
 
 
+def _short_model_name(model: str) -> str:
+    """Display short model name in TUI footer (e.g. gemini/gemini-2.5-flash -> gemini-2.5-flash)."""
+    clean = (model or "").strip()
+    if "/" in clean:
+        return clean.split("/", 1)[1]
+    return clean
+
+
 class StreamingTUI:
     """Layer 1: Rich Live streaming TUI with bounded height, live header, and cyan/dim styling."""
 
-    def __init__(self, console: Console | None = None, refresh_hz: int = 8):
+    def __init__(self, console: Console | None = None, refresh_hz: int = 8, active_model: str = ""):
         self.console = console or Console()
         self.refresh_hz = max(1, min(refresh_hz, 8))
         self._lock = threading.Lock()
@@ -127,11 +135,16 @@ class StreamingTUI:
         self._phase: str = "Coding"
         self._tokens: int = 0
         self._cost_usd: float = 0.0
+        self._model: str = active_model
         self._latest_output: str = ""
         self._touched_files: list[str] = []
         self._preview_url: str = ""
         self._verified_passed: bool = False
         self._completed_summary: dict | None = None
+
+    def set_active_model(self, model: str) -> None:
+        with self._lock:
+            self._model = model
 
     def _update_phase_for_tool(self, tool: str, arguments: str | dict | None = None) -> None:
         if tool == "VerifyProject":
@@ -153,6 +166,8 @@ class StreamingTUI:
                 self._tokens = int(payload.get("tokens") or 0)
             if "cost_usd" in payload:
                 self._cost_usd = float(payload.get("cost_usd") or 0.0)
+            if payload.get("model"):
+                self._model = str(payload.get("model"))
             if "step" in payload:
                 self._step = int(payload.get("step") or self._step)
             if "max_steps" in payload:
@@ -269,10 +284,15 @@ class StreamingTUI:
         if todo_lines:
             parts.append(Text("\nTodos:\n" + "\n".join(todo_lines), style="cyan"))
         parts.append(Text(f"\nOutput:\n{body}", style="dim"))
+        subtitle = (
+            f"[dim]Model: {_short_model_name(self._model)} | Tokens: {eff_tokens} | Cost: ${eff_cost:.5f}[/dim]"
+            if self._model
+            else f"[dim]Tokens: {eff_tokens} | Cost: ${eff_cost:.5f}[/dim]"
+        )
         return Panel(
             Group(*parts),
             title="[bold cyan]FORGE Live Session[/bold cyan]",
-            subtitle=f"[dim]Tokens: {eff_tokens} | Cost: ${eff_cost:.5f}[/dim]",
+            subtitle=subtitle,
             border_style="cyan",
         )
 
