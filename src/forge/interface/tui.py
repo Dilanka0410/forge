@@ -7,11 +7,11 @@ from forge.tools.web_and_todo_tools import todo_read
 
 
 class StreamingTUI:
-    """Layer 1 + NFR Performance: Rich Live streaming TUI rendering at >= 30 fps."""
+    """Layer 1: Rich Live streaming TUI with bounded height and cyan/dim styling."""
 
-    def __init__(self, console: Console | None = None, refresh_hz: int = 30):
+    def __init__(self, console: Console | None = None, refresh_hz: int = 8):
         self.console = console or Console()
-        self.refresh_hz = max(30, refresh_hz)
+        self.refresh_hz = max(1, min(refresh_hz, 8))
         self._lock = threading.Lock()
         self._assistant_buf: list[str] = []
         self._active_tools: list[str] = []
@@ -41,31 +41,39 @@ class StreamingTUI:
         todos = todo_read().get("todos", [])
         todo_lines = [
             f"  {'✔' if t['status'] == 'completed' else ('▶' if t['status'] == 'in_progress' else '○')} {t['content']}"
-            for t in todos[-6:]
+            for t in todos[-4:]
         ]
-        tool_text = "\n".join(self._active_tools[-6:]) or "  (none)"
-        body = "".join(self._assistant_buf)[-2500:] or "(awaiting response...)"
+        tool_text = "\n".join(self._active_tools[-4:]) or "  (none)"
+        max_body_lines = max(4, (getattr(self.console, "height", 24) or 24) - 14)
+        raw_body = "".join(self._assistant_buf)[-1200:] or "(awaiting response...)"
+        body = "\n".join(raw_body.splitlines()[-max_body_lines:])
 
         parts = [
-            Text(f"Status: {self._status_line} | Esc to interrupt", style="bold cyan"),
-            Text(f"\nTools:\n{tool_text}", style="yellow"),
+            Text(f"Status: {self._status_line} | Esc to interrupt", style="cyan"),
+            Text(f"\nTools:\n{tool_text}", style="dim"),
         ]
         if todo_lines:
-            parts.append(Text("\nTodos:\n" + "\n".join(todo_lines), style="green"))
-        parts.append(Text(f"\nOutput:\n{body}", style="white"))
+            parts.append(Text("\nTodos:\n" + "\n".join(todo_lines), style="cyan"))
+        parts.append(Text(f"\nOutput:\n{body}", style="dim"))
         return Panel(
             Group(*parts),
-            title="[bold green]FORGE Live Session (30+ FPS)[/bold green]",
-            subtitle=f"Tokens: {tokens} | Cost: ${cost_usd:.5f}",
-            border_style="green",
+            title="[bold cyan]FORGE Live Session[/bold cyan]",
+            subtitle=f"[dim]Tokens: {tokens} | Cost: ${cost_usd:.5f}[/dim]",
+            border_style="cyan",
         )
 
     def run_with_live(self, fn):
-        """Execute a turn while updating the terminal UI at >= 30 fps."""
+        """Execute a turn while updating the terminal UI without flooding the console."""
         self._assistant_buf.clear()
         self._active_tools.clear()
         self._status_line = "Starting turn..."
-        with Live(self.render_panel(), console=self.console, refresh_per_second=self.refresh_hz, transient=True) as live:
+        with Live(
+            self.render_panel(),
+            console=self.console,
+            refresh_per_second=8,
+            vertical_overflow="ellipsis",
+            transient=True,
+        ) as live:
             self._live = live
             try:
                 return fn()

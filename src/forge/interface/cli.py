@@ -230,7 +230,7 @@ def main(
         if handle_slash_command(prompt.strip(), router, agent):
             return
 
-    tui = StreamingTUI(console=console, refresh_hz=30) if (sys.stdout.isatty() and not stream_json) else None
+    tui = StreamingTUI(console=console, refresh_hz=8) if (sys.stdout.isatty() and not stream_json) else None
     if tui is not None:
         agent.on_event = tui.on_event
 

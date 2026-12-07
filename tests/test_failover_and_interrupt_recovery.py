@@ -275,3 +275,49 @@ def test_agent_loop_prompt_contains_autonomous_and_webapp_blueprint():
     assert "KPI" in sys_prompt
     assert "VerifyProject" in sys_prompt
 
+
+def test_streaming_tui_caps_items_and_uses_bounded_cyan_live(tmp_path, monkeypatch):
+    from io import StringIO
+    from rich.console import Console
+    from forge.interface.tui import StreamingTUI
+
+    monkeypatch.setattr("forge.tools.web_and_todo_tools.TODO_FILE", tmp_path / "todos.json")
+    (tmp_path / "todos.json").write_text(
+        json.dumps([{"content": f"Task {i}", "status": "pending"} for i in range(1, 8)]),
+        encoding="utf-8",
+    )
+
+    tui = StreamingTUI(console=Console(file=StringIO(), height=24))
+    assert tui.refresh_hz == 8
+    for i in range(1, 8):
+        tui.on_event("tool_call", {"tool": f"Tool{i}"})
+
+    panel = tui.render_panel()
+    assert panel.border_style == "cyan"
+    assert "cyan" in str(panel.title)
+    rendered = "\n".join(str(p) for p in panel.renderable.renderables)
+    assert "Tool4" in rendered and "Tool7" in rendered
+    assert "Tool1" not in rendered and "Tool3" not in rendered
+    assert "Task 4" in rendered and "Task 7" in rendered
+    assert "Task 1" not in rendered and "Task 3" not in rendered
+
+    live_kwargs = {}
+
+    class FakeLive:
+        def __init__(self, *args, **kwargs):
+            live_kwargs.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def update(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr("forge.interface.tui.Live", FakeLive)
+    assert tui.run_with_live(lambda: "ok") == "ok"
+    assert live_kwargs["refresh_per_second"] == 8
+    assert live_kwargs["vertical_overflow"] == "ellipsis"
+
