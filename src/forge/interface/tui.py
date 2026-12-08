@@ -121,9 +121,9 @@ def _short_model_name(model: str) -> str:
 class StreamingTUI:
     """Layer 1: Rich Live streaming TUI with bounded height, live header, and cyan/dim styling."""
 
-    def __init__(self, console: Console | None = None, refresh_hz: int = 8, active_model: str = ""):
+    def __init__(self, console: Console | None = None, refresh_hz: int = 30, active_model: str = ""):
         self.console = console or Console()
-        self.refresh_hz = max(1, min(refresh_hz, 8))
+        self.refresh_hz = max(1, refresh_hz)
         self._lock = threading.Lock()
         self._assistant_buf: list[str] = []
         self._active_tools: list[str] = []
@@ -224,6 +224,11 @@ class StreamingTUI:
                 self._status_line = f"Verification: {st}"
                 if payload.get("all_passed") is True:
                     self._verified_passed = True
+            elif event_type == "turn_interrupted":
+                self._completed_summary = None
+                self._phase = "Coding"
+                self._active_tools.clear()
+                self._status_line = "Interrupted."
             elif event_type == "turn_complete":
                 self._completed_summary = dict(payload)
                 self._status_line = "Completed"
@@ -271,7 +276,7 @@ class StreamingTUI:
 
         todo_lines = self._build_todo_lines()
         tool_text = "\n".join(self._active_tools[-4:]) or "  (none)"
-        max_body_lines = max(4, (getattr(self.console, "height", 24) or 24) - 14)
+        max_body_lines = max(4, (getattr(self.console, "height", 24) or 24) - 16)
         stream_txt = "".join(self._assistant_buf)[-1200:]
         raw_body = self._latest_output or stream_txt or "(awaiting response...)"
         body = "\n".join(raw_body.splitlines()[-max_body_lines:])
@@ -334,6 +339,7 @@ class StreamingTUI:
             self._completed_summary = None
 
         stop_ticker = threading.Event()
+        interrupted = False
 
         def _tick() -> None:
             while not stop_ticker.wait(0.5):
@@ -342,24 +348,38 @@ class StreamingTUI:
                         self._live.update(self.render_panel())
 
         ticker = threading.Thread(target=_tick, daemon=True)
+        result = ""
         with _suppress_crewai_flow_console():
             with Live(
                 self.render_panel(),
                 console=self.console,
-                refresh_per_second=8,
+                refresh_per_second=self.refresh_hz,
                 vertical_overflow="ellipsis",
                 transient=True,
+                redirect_stdout=True,
+                redirect_stderr=True,
             ) as live:
-                self._live = live
+                with self._lock:
+                    self._live = live
                 ticker.start()
                 try:
                     result = fn()
+                except BaseException:
+                    interrupted = True
+                    raise
                 finally:
                     stop_ticker.set()
                     ticker.join(timeout=1.0)
-                    self._live = None
+                    with self._lock:
+                        self._live = None
+                        self._phase = "Coding"
+                        self._step = 0
+                        self._active_tools.clear()
+                        if interrupted:
+                            self._completed_summary = None
+                            self._status_line = "Interrupted."
 
-        if self._completed_summary is not None:
+        if not interrupted and self._completed_summary is not None:
             elapsed_s = max(0.0, time.monotonic() - (self._start_time or time.monotonic()))
             self.console.bell()
             self.console.print(self._render_completion_panel(self._completed_summary, elapsed_s))

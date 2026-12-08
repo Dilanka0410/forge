@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -9,7 +10,7 @@ from typing import Callable
 from pydantic import BaseModel
 from crewai.flow.flow import Flow, start, listen, router as flow_router
 
-from forge.orchestrator.router import ModelRouter, BudgetExceededError
+from forge.orchestrator.router import ModelRouter, BudgetExceededError, UserCancelledError
 from forge.orchestrator.verify import run_self_verification
 from forge.tools.registry import get_all_tool_schemas, execute_tool
 from forge.context.indexer import generate_repo_map
@@ -297,6 +298,7 @@ def recover_dangling_tool_calls(messages: list[dict]) -> bool:
 class TurnFlowState(BaseModel):
     step: int = 0
     done: bool = False
+    interrupted: bool = False
     final_reply: str = ""
     failure_streaks: dict[str, int] = {}
     error_streaks: dict[str, int] = {}
@@ -320,6 +322,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
     def begin_turn(self):
         self.state.step = 0
         self.state.done = False
+        self.state.interrupted = False
         self.state.failure_streaks = {}
         self.state.error_streaks = {}
         self.state.last_call_key = ""
@@ -334,7 +337,8 @@ class AgentTurnFlow(Flow[TurnFlowState]):
             return "finish"
         if self.esc.interrupted.is_set():
             recover_dangling_tool_calls(self.agent.messages)
-            self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+            self.state.interrupted = True
+            self.state.final_reply = "Interrupted. [Interrupted via Esc — files and shell left in consistent state]"
             return "finish"
         if self.state.step >= self.agent.max_turns:
             self.state.final_reply = "[Max turns limit reached]"
@@ -380,18 +384,30 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
         import inspect
         schemas = get_all_tool_schemas()
+        partial_chunks: list[str] = []
         with trace_span("forge.llm_turn", {"turn": self.agent.turn_count, "step": self.state.step}):
             try:
                 chat_params = inspect.signature(self.agent.router.chat).parameters
                 chat_kwargs: dict = {"tools": schemas}
                 if "on_token" in chat_params:
-                    chat_kwargs["on_token"] = lambda tok: self.agent._emit_event("assistant_delta", {"delta": tok})
+                    def _on_stream_tok(tok: str) -> None:
+                        if tok:
+                            partial_chunks.append(tok)
+                            self.agent._emit_event("assistant_delta", {"delta": tok})
+                    chat_kwargs["on_token"] = _on_stream_tok
                 if "cancel_event" in chat_params:
                     chat_kwargs["cancel_event"] = self.esc.interrupted
                 response = self.agent.router.chat(self.agent.messages, **chat_kwargs)
-            except InterruptedError:
+            except (UserCancelledError, InterruptedError, asyncio.CancelledError, KeyboardInterrupt) as cancel_exc:
+                partial = getattr(cancel_exc, "partial_content", "") or "".join(partial_chunks)
+                if partial.strip():
+                    self.agent.messages.append(
+                        {"role": "assistant", "content": f"{partial.rstrip()}\n\n[Interrupted by user]"}
+                    )
                 recover_dangling_tool_calls(self.agent.messages)
-                self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+                self.agent._persist_mid_turn()
+                self.state.interrupted = True
+                self.state.final_reply = "Interrupted. [Interrupted via Esc — files and shell left in consistent state]"
                 self.state.done = True
                 return
 
@@ -410,7 +426,8 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
         if self.esc.interrupted.is_set():
             recover_dangling_tool_calls(self.agent.messages)
-            self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+            self.state.interrupted = True
+            self.state.final_reply = "Interrupted. [Interrupted via Esc — files and shell left in consistent state]"
             self.state.done = True
             return
 
@@ -573,10 +590,11 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                                 "content": result,
                             }
                         )
-                except InterruptedError:
+                except (UserCancelledError, InterruptedError, asyncio.CancelledError, KeyboardInterrupt):
                     recover_dangling_tool_calls(self.agent.messages)
                     self.agent._persist_mid_turn()
-                    self.state.final_reply = "[Interrupted via Esc — files and shell left in consistent state]"
+                    self.state.interrupted = True
+                    self.state.final_reply = "Interrupted. [Interrupted via Esc — files and shell left in consistent state]"
                     self.state.done = True
                     return
 
@@ -628,8 +646,9 @@ class AgentTurnFlow(Flow[TurnFlowState]):
 
     @listen("finish")
     def complete_turn(self):
+        event_name = "turn_interrupted" if (self.state.interrupted or self.esc.interrupted.is_set()) else "turn_complete"
         self.agent._emit_event(
-            "turn_complete",
+            event_name,
             {
                 "steps": self.state.step,
                 "max_steps": self.agent.max_turns,
@@ -750,14 +769,16 @@ class AgentLoop:
                 self.last_turn_steps = flow.state.step
         except BudgetExceededError:
             raise
-        except InterruptedError:
+        except (UserCancelledError, InterruptedError, asyncio.CancelledError):
             esc.trigger()
             recover_dangling_tool_calls(self.messages)
-            reply = "[Interrupted via Esc — files and shell left in consistent state]"
+            self._emit_event("turn_interrupted", {"steps": 0, "max_steps": self.max_turns})
+            reply = "Interrupted. [Interrupted via Esc — files and shell left in consistent state]"
         except KeyboardInterrupt:
             esc.trigger()
             recover_dangling_tool_calls(self.messages)
-            reply = "[Interrupted by user]"
+            self._emit_event("turn_interrupted", {"steps": 0, "max_steps": self.max_turns})
+            reply = "Interrupted."
         finally:
             esc.stop()
             if esc.interrupted.is_set():

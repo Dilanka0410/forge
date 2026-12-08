@@ -537,7 +537,7 @@ def main(
             return
 
     tui = (
-        StreamingTUI(console=console, refresh_hz=8, active_model=getattr(router, "active_model", router.models[0]))
+        StreamingTUI(console=console, refresh_hz=30, active_model=getattr(router, "active_model", router.models[0]))
         if (sys.stdout.isatty() and not stream_json)
         else None
     )
@@ -585,7 +585,10 @@ def main(
                     user_input = custom_prompt
 
             reply = _exec_turn(user_input)
-            console.print(f"\n[bold green]FORGE:[/bold green] {reply}")
+            if isinstance(reply, str) and reply.startswith("Interrupted."):
+                console.print(f"\n[yellow]{reply}[/yellow]")
+            else:
+                console.print(f"\n[bold green]FORGE:[/bold green] {reply}")
         except BudgetExceededError as e:
             console.print(f"[red]{e}[/red]")
             break

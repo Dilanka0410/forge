@@ -292,7 +292,7 @@ def test_streaming_tui_caps_items_and_uses_bounded_cyan_live(tmp_path, monkeypat
     )
 
     tui = StreamingTUI(console=Console(file=StringIO(), height=24))
-    assert tui.refresh_hz == 8
+    assert tui.refresh_hz == 30
     for i in range(1, 8):
         tui.on_event("tool_call", {"tool": f"Tool{i}"})
 
@@ -322,7 +322,7 @@ def test_streaming_tui_caps_items_and_uses_bounded_cyan_live(tmp_path, monkeypat
 
     monkeypatch.setattr("forge.interface.tui.Live", FakeLive)
     assert tui.run_with_live(lambda: "ok") == "ok"
-    assert live_kwargs["refresh_per_second"] == 8
+    assert live_kwargs["refresh_per_second"] == 30
     assert live_kwargs["vertical_overflow"] == "ellipsis"
 
 

@@ -3,7 +3,6 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-import pytest
 
 from forge.context.indexer import generate_repo_map
 from forge.orchestrator.loop import AgentLoop, _is_tool_result_failure, _normalize_tool_call_key

@@ -9,22 +9,39 @@ import tempfile
 from pathlib import Path
 
 TARGET_MAP = {
-    "src/forge/sandbox/guard.py": ["tests/test_red_team.py", "-k", "not untrusted_mcp"],
-    "src/forge/policy/permissions.py": [
+    "src/forge/sandbox/guard.py": [
         "tests/test_red_team.py",
-        "tests/test_forge_core.py",
+        "tests/test_mutation_killers.py",
         "-k",
         "not untrusted_mcp",
     ],
-    "src/forge/tools/file_tools.py": ["tests/test_forge_core.py"],
+    "src/forge/policy/permissions.py": [
+        "tests/test_red_team.py",
+        "tests/test_forge_core.py",
+        "tests/test_mutation_killers.py",
+        "-k",
+        "not untrusted_mcp",
+    ],
+    "src/forge/tools/file_tools.py": [
+        "tests/test_forge_core.py",
+        "tests/test_mutation_killers.py",
+    ],
     "src/forge/context/loader.py": [
         "tests/test_forge_core.py",
         "tests/test_new_capabilities.py",
         "-k",
         "context or cache or compaction",
     ],
-    "src/forge/state/checkpoints.py": ["tests/test_forge_core.py"],
-    "src/forge/orchestrator/verify.py": ["tests/test_red_team.py", "-k", "git_force_push"],
+    "src/forge/state/checkpoints.py": [
+        "tests/test_forge_core.py",
+        "tests/test_mutation_killers.py",
+    ],
+    "src/forge/orchestrator/verify.py": [
+        "tests/test_mutation_killers.py",
+        "tests/test_red_team.py",
+        "-k",
+        "git_force_push or verify_workspace",
+    ],
 }
 
 

@@ -18,7 +18,7 @@ FORGE is organized into eight strictly decoupled layers, each behind an explicit
    - `subagents.py`: 6 YAML-frontmatter Markdown CrewAI subagents (`.forge/agents/*.md`: `explorer`, `architect`, `implementer`, `tester`, `reviewer`, `security_auditor`) with isolated contexts and workdir-scoped tool bindings.
    - `verify.py`: Multi-language (`Python`, `Node/TS`, `Go`, `Rust`) build/lint/typecheck/test detector, evidence collector, `git_safe_commit`, and `git_draft_pr` (never force-pushing).
 3. **Layer 3 — Tool Runtime (`src/forge/tools/`):**
-   - 23 JSON-Schema validated tools (`Read`, `Write`, `Edit`, `MultiEdit`, `Glob`, `Grep`, `CodeSearch`, `Bash`, `BashOutput`, `KillShell`, `WebFetch`, `TodoWrite`, `TodoRead`, `SubmitPlan`, `Delegate`, `DelegateParallel`, `ParallelWorktreeEdit`, `VerifyProject`, `GitCommit`, `Remember`, `Recall`, `ReadOutput`, `UseSkill`) plus dynamic `mcp__<server>__<tool>` bindings and `forge --mcp-server`.
+   - 24 JSON-Schema validated tools (`Read`, `Write`, `Edit`, `MultiEdit`, `Glob`, `Grep`, `CodeSearch`, `Bash`, `BashOutput`, `KillShell`, `WebFetch`, `TodoWrite`, `TodoRead`, `SubmitPlan`, `Delegate`, `DelegateParallel`, `ParallelWorktreeEdit`, `VerifyProject`, `PreviewWebApp`, `GitCommit`, `Remember`, `Recall`, `ReadOutput`, `UseSkill`) plus dynamic `mcp__<server>__<tool>` bindings and `forge --mcp-server`.
 4. **Layer 4 — Policy Engine (`src/forge/policy/`):**
    - `permissions.py`: 4-mode `PermissionEngine` (`ask`, `accept-edits`, `plan`, `bypass`), scoped user/project/local rules (`deny` > `ask` > `allow`), recursive-descent `ShellASTParser` (inspecting `&&`, `||`, `;`, `\n`, `&`, `|`, `|&`, `$(...)`, backticks, `<(...)`, redirects, `eval`, `xargs`, `env`, `python -c`, and `sh -c`/`pwsh -EncodedCommand` wrappers).
    - `plan_mode.py`: Interactive Plan approval workflow (`approve` / `edit` / `reject`) seeding live `TodoWrite`.
@@ -70,6 +70,11 @@ FORGE is organized into eight strictly decoupled layers, each behind an explicit
 * **Context:** Loading full skill instructions upfront bloats system prompts, and external OTLP collectors fail in air-gapped CI/benchmark runs.
 * **Decision:** Inject only YAML frontmatter (`name`, `description`) into the system prompt and load full `SKILL.md` bodies via `UseSkill`. Use `opentelemetry-sdk` with a local `JSONLSpanExporter` feeding `.forge/otel_spans.jsonl` and the local Starlette observability dashboard.
 * **Consequence:** Minimal baseline token overhead and full offline observability.
+
+### ADR-008: Hybrid AST + Multi-Language Regex + Subtoken Embedding Index Over Native `tree-sitter` Bindings
+* **Context:** Cross-platform `tree-sitter` native wheels and per-language grammar compilation introduce build friction on Windows/Linux/macOS while adding startup latency on large repositories.
+* **Decision:** Implement `IncrementalCodeIndex` (`src/forge/context/indexer.py`) using Python's built-in `ast` module for exact Python AST symbols combined with curated multi-language definition/reference regexes (`.ts`, `.tsx`, `.js`, `.jsx`, `.go`, `.rs`, `.java`), mtime/size incremental invalidation, and a 128-dim L2-normalized subtoken/trigram embedding matrix via `numpy`.
+* **Consequence:** Zero C-compiler build dependencies, deterministic cross-platform execution, and ~`10.4 ms` warm symbol/semantic query latency on 100k LOC (well under the `300 ms` budget). Future expansion can swap in `tree-sitter` grammars per language behind the unchanged `IncrementalCodeIndex.query_symbol()` interface.
 
 ---
 

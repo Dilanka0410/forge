@@ -704,6 +704,167 @@ def test_gemini_retry_delay_parsing_same_provider_429_fallback_and_clean_summary
     assert "openai/gpt-4o-mini" not in seen_models
 
 
+def test_esc_cancel_does_not_disable_model_preserves_partial_and_resets_tui(tmp_path, monkeypatch, capsys):
+    import threading
+    import pytest
+    from forge.orchestrator.router import UserCancelledError, classify_error
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaCancelTestKey")
+    monkeypatch.delenv("FORGE_ALLOW_CROSS_PROVIDER_FALLBACK", raising=False)
+
+    # 1. Cancel mid-stream: stream closes cleanly, model stays enabled, NO failover / "All providers failed"
+    cancel_ev = threading.Event()
+    stream_closed = {"closed": False}
+
+    class ClosableStream:
+        def __init__(self, chunks):
+            self._it = iter(chunks)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._it)
+
+        def close(self):
+            stream_closed["closed"] = True
+
+    def fake_completion(**kwargs):
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite" and not cancel_ev.is_set():
+            # On turn 1 (stream mode): emit 1 token then simulate Esc trigger before 2nd chunk
+            class TriggeringStream(ClosableStream):
+                def __init__(self):
+                    super().__init__([
+                        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Partial ", tool_calls=None))], usage=None),
+                        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="more", tool_calls=None))], usage=None),
+                    ])
+                    self._count = 0
+
+                def __next__(self):
+                    self._count += 1
+                    if self._count == 2:
+                        cancel_ev.set()
+                    return super().__next__()
+
+            if kwargs.get("stream") and getattr(fake_completion, "call_no", 0) == 0:
+                fake_completion.call_no = 1
+                return TriggeringStream()
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Resumed OK on Gemini", tool_calls=None))],
+            usage=SimpleNamespace(total_tokens=15, prompt_tokens=5),
+        )
+
+    fake_completion.call_no = 0
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.0001)
+    monkeypatch.setattr("forge.orchestrator.router.time.sleep", lambda _: None)
+
+    router = ModelRouter(models=["gemini/gemini-3.5-flash-lite", "openai/gpt-4o-mini"], strict_provider=True)
+    with pytest.raises(UserCancelledError) as cancel_info:
+        router.chat([{"role": "user", "content": "hi"}], cancel_event=cancel_ev)
+
+    assert stream_closed["closed"] is True
+    assert cancel_info.value.partial_content == "Partial "
+    assert "gemini/gemini-3.5-flash-lite" not in router._disabled_models
+    assert router.models[0] == "gemini/gemini-3.5-flash-lite"
+    out = capsys.readouterr().out
+    assert "disabled for session" not in out
+    assert "All providers failed" not in out
+
+    # Next request on the SAME router & SAME model succeeds immediately
+    cancel_ev.clear()
+    resp2 = router.chat([{"role": "user", "content": "next"}])
+    assert resp2.choices[0].message.content == "Resumed OK on Gemini"
+    assert router.active_model == "gemini/gemini-3.5-flash-lite"
+
+    # 2. AgentLoop preserves partial output on UserCancelledError and emits turn_interrupted
+    partial_loop = AgentLoop(router=router, auto_verify=False)
+    monkeypatch.setattr(
+        router,
+        "chat",
+        lambda msgs, tools=None, **kw: (_ for _ in ()).throw(
+            UserCancelledError("Cancelled via Esc during LLM stream.", partial_content="Working on route")
+        ),
+    )
+    events: list[str] = []
+    partial_loop.on_event = lambda et, pl: events.append(et)
+    reply = partial_loop.run_turn("Build API")
+    assert reply.startswith("Interrupted.")
+    assert "turn_interrupted" in events
+    assert "turn_complete" not in events
+    assert any(
+        m.get("role") == "assistant" and "Working on route" in str(m.get("content", "")) and "[Interrupted by user]" in str(m.get("content", ""))
+        for m in partial_loop.messages
+    )
+
+    # 3. Real auth error vs rate_limit error classification & hints
+    auth_exc = litellm.AuthenticationError(message="401 Invalid key", llm_provider="gemini", model="gemini/gemini-3.5-flash-lite")
+    rate_exc = litellm.RateLimitError(message="429 too many requests", llm_provider="gemini", model="gemini/gemini-3.5-flash-lite")
+    assert classify_error(auth_exc) == "auth_error"
+    assert classify_error(rate_exc) == "rate_limit"
+    assert classify_error(TimeoutError("timed out")) == "transient"
+
+    auth_router = ModelRouter(models=["gemini/gemini-3.5-flash-lite"], strict_provider=True, max_retries=3)
+    monkeypatch.setattr("litellm.completion", lambda **kw: (_ for _ in ()).throw(auth_exc))
+    with pytest.raises(RuntimeError) as auth_err:
+        auth_router.chat([{"role": "user", "content": "hi"}])
+    assert "gemini/gemini-3.5-flash-lite" in auth_router._disabled_models
+    assert "/key gemini" in str(auth_err.value)
+    assert "FORGE_ALLOW_CROSS_PROVIDER_FALLBACK=1" in str(auth_err.value)
+
+    # Rate limit must NOT disable model and must NOT suggest `/key` credentials fix
+    rate_router = ModelRouter(models=["gemini/gemini-3.5-flash-lite"], strict_provider=True, max_retries=3)
+    monkeypatch.setattr("litellm.completion", lambda **kw: (_ for _ in ()).throw(rate_exc))
+    with pytest.raises(RuntimeError) as rate_err:
+        rate_router.chat([{"role": "user", "content": "hi"}])
+    assert "gemini/gemini-3.5-flash-lite" not in rate_router._disabled_models
+    assert "/key" not in str(rate_err.value)
+
+    # 4. StreamingTUI stops Live cleanly in finally and resets phase from Verifying on error/cancel
+    buf = io.StringIO()
+    con = Console(file=buf, width=120, height=24, force_terminal=False)
+    tui = StreamingTUI(console=con)
+    live_exits = {"n": 0}
+
+    class SpyLive:
+        def __init__(self, renderable, *a, **kw):
+            assert kw.get("vertical_overflow") == "ellipsis"
+            assert kw.get("redirect_stdout") is True
+            assert kw.get("redirect_stderr") is True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            live_exits["n"] += 1
+            return False
+
+        def update(self, r):
+            pass
+
+    monkeypatch.setattr("forge.interface.tui.Live", SpyLive)
+
+    def fail_during_verifying():
+        tui.on_event("tool_call", {"tool": "VerifyProject", "arguments": "{}"})
+        assert tui._phase == "Verifying"
+        tui.on_event("turn_interrupted", {"steps": 1, "max_steps": 40})
+        return "Interrupted."
+
+    res = tui.run_with_live(fail_during_verifying)
+    assert res == "Interrupted."
+    assert live_exits["n"] == 1
+    assert tui._live is None
+    assert tui._phase == "Coding"
+    assert "FORGE Task Completed" not in buf.getvalue()
+
+
+
 
 
 

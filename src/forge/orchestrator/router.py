@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -27,6 +28,14 @@ RATE_LIMIT_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0)
 
 class BudgetExceededError(Exception):
     pass
+
+
+class UserCancelledError(InterruptedError):
+    """Raised when the user interrupts execution (Esc / Ctrl+C); never a provider error."""
+
+    def __init__(self, message: str = "Cancelled by user.", partial_content: str = ""):
+        super().__init__(message)
+        self.partial_content = partial_content
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -106,36 +115,51 @@ _NON_RETRYABLE_ERROR_NAMES = frozenset(
     }
 )
 _NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_DISABLEABLE_ERROR_CLASSES = frozenset({"auth_error", "bad_request", "model_not_found"})
+
+
+def classify_error(exc: Exception | None) -> str:
+    """Classify an exception into user_cancelled, auth_error, rate_limit, transient, bad_request, model_not_found, or unknown."""
+    if exc is None:
+        return "unknown"
+    if isinstance(exc, (UserCancelledError, InterruptedError, asyncio.CancelledError, KeyboardInterrupt)):
+        return "user_cancelled"
+
+    ename = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+
+    if ename in ("AuthenticationError", "PermissionDeniedError") or status in (401, 403):
+        return "auth_error"
+    if ename == "NotFoundError" or status == 404:
+        return "model_not_found"
+    if ename in ("BadRequestError", "UnprocessableEntityError") or status in (400, 422):
+        return "bad_request"
+    if _is_rate_limit_error(exc):
+        return "rate_limit"
+    if (
+        isinstance(exc, (ConnectionError, TimeoutError))
+        or ename in ("APIConnectionError", "ServiceUnavailableError", "InternalServerError", "Timeout")
+        or status in (500, 502, 503, 504)
+    ):
+        return "transient"
+    if any(tok in msg for tok in ("invalid api key", "api key not valid", "unauthorized", "authentication")):
+        return "auth_error"
+    if "not found" in msg and "model" in msg:
+        return "model_not_found"
+    if any(tok in msg for tok in ("500", "502", "503", "504", "timeout", "timed out", "connection", "temporarily")):
+        return "transient"
+    return "unknown"
 
 
 def _is_non_retryable_model_error(exc: Exception) -> bool:
-    """Return True when the error indicates an invalid/auth/missing model rather than transient failure."""
-    if type(exc).__name__ in _NON_RETRYABLE_ERROR_NAMES:
-        return True
-    if getattr(exc, "status_code", None) in _NON_RETRYABLE_STATUS_CODES:
-        return True
-    return not _is_retryable_error(exc)
+    """Return True only for auth_error, bad_request, or model_not_found."""
+    return classify_error(exc) in _DISABLEABLE_ERROR_CLASSES
 
 
 def _is_retryable_error(exc: Exception) -> bool:
-    if type(exc).__name__ in _NON_RETRYABLE_ERROR_NAMES:
-        return False
-    if getattr(exc, "status_code", None) in _NON_RETRYABLE_STATUS_CODES:
-        return False
-    if _is_rate_limit_error(exc):
-        return True
-    if isinstance(exc, (ConnectionError, TimeoutError)):
-        return True
-    if type(exc).__name__ in ("APIConnectionError", "ServiceUnavailableError", "InternalServerError", "Timeout"):
-        return True
-    msg = str(exc).lower()
-    status = getattr(exc, "status_code", None)
-    if status in (429, 500, 502, 503, 504):
-        return True
-    return any(
-        tok in msg
-        for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "timed out", "connection", "temporarily")
-    )
+    kind = classify_error(exc)
+    return kind in ("rate_limit", "transient")
 
 
 def _supports_reasoning_effort(model: str) -> bool:
@@ -162,47 +186,58 @@ def _assemble_stream_response(
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    """Consume a LiteLLM streaming iterator, stream text tokens live, and assemble tool_calls."""
+    """Consume a LiteLLM streaming iterator, stream text tokens live, and close stream on exit/cancel."""
     content_parts: list[str] = []
     tc_map: dict[int, dict] = {}
     usage = None
 
-    for chunk in stream_iter:
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Cancelled via Esc during LLM stream.")
-        if getattr(chunk, "usage", None) is not None:
-            usage = chunk.usage
-        choices = getattr(chunk, "choices", None)
-        if not choices:
-            continue
-        delta = getattr(choices[0], "delta", None)
-        if delta is None:
-            continue
-
-        c_delta = getattr(delta, "content", None)
-        if isinstance(c_delta, str) and c_delta:
-            content_parts.append(c_delta)
-            if on_token is not None:
-                on_token(c_delta)
-
-        tc_deltas = getattr(delta, "tool_calls", None)
-        if tc_deltas:
-            for tc_d in tc_deltas:
-                idx = int(getattr(tc_d, "index", 0) or 0)
-                entry = tc_map.setdefault(
-                    idx,
-                    {"id": "", "type": "function", "name": "", "arguments": []},
+    try:
+        for chunk in stream_iter:
+            if cancel_event is not None and cancel_event.is_set():
+                raise UserCancelledError(
+                    "Cancelled via Esc during LLM stream.",
+                    partial_content="".join(content_parts),
                 )
-                if getattr(tc_d, "id", None):
-                    entry["id"] = tc_d.id
-                if getattr(tc_d, "type", None):
-                    entry["type"] = tc_d.type
-                fn_d = getattr(tc_d, "function", None)
-                if fn_d is not None:
-                    if getattr(fn_d, "name", None):
-                        entry["name"] += fn_d.name
-                    if getattr(fn_d, "arguments", None):
-                        entry["arguments"].append(fn_d.arguments)
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+
+            c_delta = getattr(delta, "content", None)
+            if isinstance(c_delta, str) and c_delta:
+                content_parts.append(c_delta)
+                if on_token is not None:
+                    on_token(c_delta)
+
+            tc_deltas = getattr(delta, "tool_calls", None)
+            if tc_deltas:
+                for tc_d in tc_deltas:
+                    idx = int(getattr(tc_d, "index", 0) or 0)
+                    entry = tc_map.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "name": "", "arguments": []},
+                    )
+                    if getattr(tc_d, "id", None):
+                        entry["id"] = tc_d.id
+                    if getattr(tc_d, "type", None):
+                        entry["type"] = tc_d.type
+                    fn_d = getattr(tc_d, "function", None)
+                    if fn_d is not None:
+                        if getattr(fn_d, "name", None):
+                            entry["name"] += fn_d.name
+                        if getattr(fn_d, "arguments", None):
+                            entry["arguments"].append(fn_d.arguments)
+    finally:
+        close_fn = getattr(stream_iter, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     content_str = "".join(content_parts)
     ordered_indices = sorted(tc_map.keys())
@@ -257,14 +292,28 @@ def _get_provider_step_delay(model: str) -> float:
 
 
 def _format_provider_error_hint(provider: str, model: str, exc: Exception | None) -> str:
-    """Build a clear, concise provider-specific error explanation without raw JSON noise."""
+    """Build a clear, error-specific explanation without false credential advice on non-auth errors."""
     prov = provider or infer_provider_from_model(model) or "unknown"
     short_err = _summarize_error(exc, max_len=200)
-    return (
-        f"Provider '{prov}' failed on model '{model}' ({short_err}). "
-        f"Cross-provider fallback is disabled; check your {prov.upper()} credentials/quota "
-        f"or run '/key {prov} <API_KEY>' / '/model'."
-    )
+    kind = classify_error(exc)
+
+    if kind == "auth_error":
+        action = f"Check your {prov.upper()} API key or run '/key {prov} <API_KEY>'."
+    elif kind == "rate_limit":
+        action = "Rate limit/quota reached; wait a moment and retry or switch models with '/model'."
+    elif kind == "model_not_found":
+        action = f"Model '{model}' was not found or is unavailable; switch models with '/model'."
+    elif kind == "bad_request":
+        action = "Provider rejected the request (400 Bad Request); check parameters or switch models with '/model'."
+    elif kind == "transient":
+        action = "Temporary network/server error after retries; please try again."
+    else:
+        action = "Check the error details above or switch models with '/model'."
+
+    if not is_cross_provider_fallback_enabled():
+        fb_note = "Cross-provider fallback is disabled (set FORGE_ALLOW_CROSS_PROVIDER_FALLBACK=1 to enable)."
+        return f"Provider '{prov}' failed on model '{model}' ({short_err}). {action} {fb_note}"
+    return f"Provider '{prov}' failed on model '{model}' ({short_err}). {action}"
 
 
 class ModelRouter:
@@ -417,7 +466,7 @@ class ModelRouter:
             long_wait_used = False
             for attempt in range(self.max_retries):
                 if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("Cancelled via Esc before LLM request.")
+                    raise UserCancelledError("Cancelled via Esc before LLM request.")
                 try:
                     min_spacing = _get_provider_step_delay(model)
                     if min_spacing > 0 and self._last_llm_call_ts is not None:
@@ -426,7 +475,7 @@ class ModelRouter:
                         if remaining > 0.01:
                             time.sleep(remaining)
                             if cancel_event is not None and cancel_event.is_set():
-                                raise InterruptedError("Cancelled via Esc during pacing delay.")
+                                raise UserCancelledError("Cancelled via Esc during pacing delay.")
 
                     kwargs: dict = {
                         "model": model,
@@ -497,18 +546,27 @@ class ModelRouter:
 
                     return response
 
+                except (UserCancelledError, InterruptedError, asyncio.CancelledError, KeyboardInterrupt):
+                    # User cancellation must never disable a model, trigger failover, or be reported as provider error
+                    self._last_llm_call_ts = None
+                    raise
+
                 except Exception as e:
                     last_error = e
                     short_err = _summarize_error(e, max_len=120)
+                    err_kind = classify_error(e)
                     if not _is_retryable_error(e):
-                        disabled_during_call = True
-                        with self._lock:
-                            self._disabled_models.add(model)
-                            self.models = [m for m in self.models if m not in self._disabled_models]
-                            for rk, rv in list(self.role_models.items()):
-                                if rv == model:
-                                    self.role_models.pop(rk, None)
-                        print(f"  [Router] {model} non-retryable error ({short_err}); disabled for session, failing over")
+                        if err_kind in _DISABLEABLE_ERROR_CLASSES:
+                            disabled_during_call = True
+                            with self._lock:
+                                self._disabled_models.add(model)
+                                self.models = [m for m in self.models if m not in self._disabled_models]
+                                for rk, rv in list(self.role_models.items()):
+                                    if rv == model:
+                                        self.role_models.pop(rk, None)
+                            print(f"  [Router] {model} {err_kind} ({short_err}); disabled for session, failing over")
+                        else:
+                            print(f"  [Router] {model} non-retryable error ({short_err}); failing over")
                         break  # Fail over immediately on non-retryable error
                     if attempt + 1 < self.max_retries:
                         err_lower = str(e).lower()
