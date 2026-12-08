@@ -620,7 +620,9 @@ def test_loop_breaker_on_repeated_non_unique_match_and_identical_calls(tmp_path,
 
     loop2 = AgentLoop(router=router, auto_verify=False)
     assert loop2.run_turn("Read app") == "Proceeded to VerifyProject"
-    assert exec_calls["n"] == 2  # 3rd identical Read blocked before execution
+    assert exec_calls["n"] == 1  # 2nd identical Read returns anti-loop hint, 3rd hits Hard Dispatch Guard
+    dup_read_msgs = [m for m in loop2.messages if m.get("role") == "tool" and "File already read above" in str(m.get("content", ""))]
+    assert len(dup_read_msgs) == 1
     breaker_msgs2 = [m for m in loop2.messages if m.get("role") == "tool" and "LOOP_BREAKER_TRIGGERED" in str(m.get("content", ""))]
     assert len(breaker_msgs2) == 1
     assert "Stop repeating Read on app.py" in breaker_msgs2[0]["content"]
@@ -665,9 +667,9 @@ def test_router_rate_limit_exponential_backoff_and_retry_after(monkeypatch):
     resp = router.chat([{"role": "user", "content": "hi"}])
     assert resp.choices[0].message.content == "Recovered after RateLimitError"
     assert attempts["n"] == 4
-    assert 4.0 <= sleeps[0] <= 4.5
+    assert 2.0 <= sleeps[0] <= 2.5
     assert sleeps[1] == 6.5
-    assert 16.0 <= sleeps[2] <= 16.5
+    assert 8.0 <= sleeps[2] <= 8.5
 
 
 def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
@@ -1057,6 +1059,158 @@ def test_parallel_multi_tool_execution_and_aggressive_pruning(tmp_path, monkeypa
     assert write_sequence == ["1", "2"]
     tool_msgs = [m for m in loop.messages if m.get("role") == "tool"]
     assert [m["tool_call_id"] for m in tool_msgs] == ["tc_a", "tc_b", "tc_w1", "tc_w2"]
+
+
+def test_auto_compact_24k_duplicate_read_guard_6k_truncation_and_free_tier_pacing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from forge.orchestrator.loop import (
+        AgentLoop,
+        auto_compact_tool_history,
+        truncate_large_tool_result,
+    )
+    from forge.orchestrator.router import ModelRouter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+
+    # (a) Auto-compaction triggers above 24,000 tokens and preserves latest 4 messages
+    big_chunk = "word " * 26000  # > 24k tokens (~26k words)
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "t_read", "type": "function", "function": {"name": "Read", "arguments": '{"path": "a.py"}'}},
+                {"id": "t_glob", "type": "function", "function": {"name": "Glob", "arguments": '{"pattern": "*"}'}},
+                {"id": "t_bash", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t_read", "content": big_chunk},
+        {"role": "tool", "tool_call_id": "t_glob", "content": "file1\nfile2\n" + ("g" * 500)},
+        {"role": "tool", "tool_call_id": "t_bash", "content": "stdout\n" + ("b" * 500)},
+        {"role": "assistant", "content": "tail_1"},
+        {"role": "user", "content": "tail_2"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "t_recent", "type": "function", "function": {"name": "Read", "arguments": '{"path": "b.py"}'}}]},
+        {"role": "tool", "tool_call_id": "t_recent", "content": "recent_full_output_" + ("r" * 400)},
+    ]
+    compacted_n = auto_compact_tool_history(msgs, token_threshold=24000, max_turns=12, keep_recent_messages=4)
+    assert compacted_n == 3
+    assert msgs[2]["content"] == "[truncated prior tool output]"
+    assert msgs[3]["content"] == "[truncated prior tool output]"
+    assert msgs[4]["content"] == "[truncated prior tool output]"
+    assert msgs[-1]["content"].startswith("recent_full_output_")
+
+    # (b) Oversized Read & Bash outputs > 6,000 chars are truncated with line-range marker
+    huge_read = "line\n" * 2000
+    trunc_read = truncate_large_tool_result("Read", huge_read, max_chars=6000)
+    assert len(trunc_read) <= 6000
+    assert "[output truncated; use line ranges]" in trunc_read
+    trunc_bash = truncate_large_tool_result("Bash", "x" * 7500, max_chars=6000)
+    assert len(trunc_bash) <= 6000
+    assert "[output truncated; use line ranges]" in trunc_bash
+
+    # (c) Duplicate consecutive Read returns short anti-loop hint; Write clears cache for re-read
+    router = ModelRouter(models=["mock/model"])
+    step = {"n": 0}
+
+    def make_tc(tc_id: str, name: str, args: dict):
+        arg_str = json.dumps(args)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="",
+                        tool_calls=[SimpleNamespace(id=tc_id, function=SimpleNamespace(name=name, arguments=arg_str))],
+                        model_dump=lambda: {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": tc_id, "type": "function", "function": {"name": name, "arguments": arg_str}}],
+                        },
+                    )
+                )
+            ],
+            usage=SimpleNamespace(total_tokens=10),
+        )
+
+    def fake_chat(call_msgs, tools=None, **kw):
+        step["n"] += 1
+        if step["n"] == 1:
+            return make_tc("r1", "Read", {"path": "main.py"})
+        if step["n"] == 2:
+            # Same file & range without Write/Edit -> blocked with short hint
+            return make_tc("r2", "Read", {"path": "main.py", "start_line": 1})
+        if step["n"] == 3:
+            return make_tc("w1", "Write", {"path": "main.py", "content": "updated = True\n"})
+        if step["n"] == 4:
+            # After Write, re-reading main.py is allowed again
+            return make_tc("r3", "Read", {"path": "main.py"})
+        return _mock_text_response("Finished cleanly")
+
+    monkeypatch.setattr(router, "chat", fake_chat)
+    exec_log: list[str] = []
+
+    def fake_exec(name, raw_args, cancel_event=None):
+        exec_log.append(f"{name}:{json.loads(raw_args)['path']}")
+        if name == "Read":
+            return json.dumps({"content": "1: " + ("a" * 6500)})
+        return json.dumps({"status": "ok"})
+
+    monkeypatch.setattr("forge.orchestrator.loop.execute_tool", fake_exec)
+    truncated_seen: list[str] = []
+    orig_trunc = truncate_large_tool_result
+
+    def spy_trunc(tname, res, max_chars=6000):
+        out = orig_trunc(tname, res, max_chars=max_chars)
+        truncated_seen.append(out)
+        return out
+
+    monkeypatch.setattr("forge.orchestrator.loop.truncate_large_tool_result", spy_trunc)
+    loop = AgentLoop(router=router, auto_verify=False)
+    assert loop.run_turn("Edit main.py") == "Finished cleanly"
+    assert exec_log == ["Read:main.py", "Write:main.py", "Read:main.py"]
+    tool_outputs = [m["content"] for m in loop.messages if m.get("role") == "tool"]
+    assert tool_outputs[1] == "File already read above — do not re-read; proceed directly to writing/editing code."
+    assert len(truncated_seen[0]) <= 6000
+    assert "[output truncated; use line ranges]" in truncated_seen[0]
+    assert len(tool_outputs[-1]) <= 6000
+
+    # (d) Free-tier pacing enforces 2.0s spacing between consecutive gemini/* / groq/* calls & honors FORGE_STEP_DELAY
+    monkeypatch.delenv("FORGE_STEP_DELAY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeKey")
+    sleeps: list[float] = []
+    monkeypatch.setattr("forge.orchestrator.router.time.sleep", lambda s: sleeps.append(s))
+    mono_vals = iter([100.0, 100.2, 102.5])
+    monkeypatch.setattr("forge.orchestrator.router.time.monotonic", lambda: next(mono_vals))
+    monkeypatch.setattr(
+        "litellm.completion",
+        lambda **kw: SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+            usage=SimpleNamespace(total_tokens=5, prompt_tokens=2),
+        ),
+    )
+    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.0)
+
+    paced_router = ModelRouter(models=["gemini/gemini-3.5-flash-lite"])
+    paced_router.chat([{"role": "user", "content": "one"}])
+    paced_router.chat([{"role": "user", "content": "two"}])
+    assert len(sleeps) == 1
+    assert abs(sleeps[0] - 1.8) < 0.05
+
+    monkeypatch.setenv("FORGE_STEP_DELAY", "0.5")
+    sleeps.clear()
+    mono_vals2 = iter([200.0, 200.1, 200.6])
+    monkeypatch.setattr("forge.orchestrator.router.time.monotonic", lambda: next(mono_vals2))
+    paced_router2 = ModelRouter(models=["groq/llama-3.3-70b-versatile"])
+    paced_router2.chat([{"role": "user", "content": "one"}])
+    paced_router2.chat([{"role": "user", "content": "two"}])
+    assert len(sleeps) == 1
+    assert abs(sleeps[0] - 0.4) < 0.05
+
 
 
 

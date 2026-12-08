@@ -132,6 +132,73 @@ def _extract_error_type(result_str: str) -> str | None:
     return None
 
 
+def _normalize_read_key(raw_args: str) -> str:
+    """Normalize Read tool arguments (path, start_line, end_line) for duplicate-read detection."""
+    try:
+        parsed = json.loads(raw_args) if raw_args else {}
+        if isinstance(parsed, dict):
+            path = str(parsed.get("path", "")).strip()
+            start = parsed.get("start_line", 1)
+            end = parsed.get("end_line")
+            return json.dumps({"path": path, "start_line": start, "end_line": end}, sort_keys=True)
+    except Exception:
+        pass
+    return _normalize_tool_call_key("Read", raw_args)
+
+
+def truncate_large_tool_result(tool_name: str, result: str, max_chars: int = 6000) -> str:
+    """Truncate any single Read or Bash output exceeding max_chars with a line-range hint."""
+    if tool_name not in ("Read", "Bash") or not isinstance(result, str) or len(result) <= max_chars:
+        return result
+    marker = "\n... [output truncated; use line ranges]"
+    keep = max(0, max_chars - len(marker))
+    return result[:keep] + marker
+
+
+def auto_compact_tool_history(
+    messages: list[dict],
+    token_threshold: int = 24000,
+    max_turns: int = 12,
+    keep_recent_messages: int = 4,
+    current_step: int = 0,
+) -> int:
+    """Auto-truncate older Read/Glob/Bash tool results when history exceeds token or turn limits."""
+    approx_tokens = count_exact_tokens(messages)
+    turns = max(
+        current_step,
+        sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant"),
+    )
+    if approx_tokens <= token_threshold and turns < max_turns:
+        return 0
+
+    cutoff = max(0, len(messages) - keep_recent_messages)
+    if cutoff <= 0:
+        return 0
+
+    tc_id_to_name: dict[str, str] = {}
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict) and tc.get("id"):
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict) and fn.get("name"):
+                        tc_id_to_name[str(tc["id"])] = str(fn["name"])
+
+    compacted = 0
+    for idx in range(cutoff):
+        msg = messages[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        content = str(msg.get("content") or "")
+        if content == "[truncated prior tool output]" or content.startswith("[truncated prior tool output"):
+            continue
+        tname = tc_id_to_name.get(str(msg.get("tool_call_id") or ""), "")
+        if tname in ("Read", "Glob", "Bash", "") or len(content) > 100:
+            messages[idx] = {**msg, "content": "[truncated prior tool output]"}
+            compacted += 1
+    return compacted
+
+
 def prune_old_tool_outputs(
     messages: list[dict],
     keep_recent: int = 2,
@@ -235,6 +302,7 @@ class TurnFlowState(BaseModel):
     error_streaks: dict[str, int] = {}
     last_call_key: str = ""
     identical_call_streak: int = 0
+    recent_read_steps: dict[str, int] = {}
     touched_files: list[str] = []
     preview_url: str = ""
 
@@ -256,6 +324,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
         self.state.error_streaks = {}
         self.state.last_call_key = ""
         self.state.identical_call_streak = 0
+        self.state.recent_read_steps = {}
         self.state.touched_files = []
         self.state.preview_url = ""
 
@@ -289,6 +358,15 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 "cost_usd": self.agent.router.total_cost_usd,
                 "model": getattr(self.agent.router, "active_model", "") or (self.agent.router.models[0] if self.agent.router.models else ""),
             },
+        )
+
+        # Auto-compact older Read/Glob/Bash tool outputs before token bloat (>24k tokens or >=12 turns)
+        auto_compact_tool_history(
+            self.agent.messages,
+            token_threshold=24000,
+            max_turns=12,
+            keep_recent_messages=4,
+            current_step=self.state.step,
         )
 
         # Prune older tool outputs before token checks & LLM call to minimize TTFT
@@ -348,6 +426,7 @@ class AgentTurnFlow(Flow[TurnFlowState]):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 pending = []
                 in_flight_mutating: dict[str, object] = {}
+                batch_reads: set[str] = set()
                 for tc in msg.tool_calls:
                     call_key = _normalize_tool_call_key(tc.function.name, tc.function.arguments)
                     key_arg = _extract_key_arg(tc.function.arguments)
@@ -357,6 +436,15 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                     )
                     is_identical_loop = (
                         call_key == self.state.last_call_key and self.state.identical_call_streak >= 2
+                    )
+                    read_key = _normalize_read_key(tc.function.arguments) if tc.function.name == "Read" else ""
+                    last_read_step = self.state.recent_read_steps.get(read_key) if read_key else None
+                    is_duplicate_recent_read = bool(
+                        read_key
+                        and (
+                            read_key in batch_reads
+                            or (last_read_step is not None and (self.state.step - last_read_step) <= 3)
+                        )
                     )
                     if is_non_unique_loop or (
                         is_identical_loop
@@ -374,6 +462,14 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                             }
                         )
                         pending.append((tc, call_key, key_arg, None, blocked_msg))
+                    elif is_duplicate_recent_read:
+                        if call_key == self.state.last_call_key:
+                            self.state.identical_call_streak += 1
+                        else:
+                            self.state.last_call_key = call_key
+                            self.state.identical_call_streak = 1
+                        dup_read_msg = "File already read above — do not re-read; proceed directly to writing/editing code."
+                        pending.append((tc, call_key, key_arg, None, dup_read_msg))
                     elif self.state.failure_streaks.get(call_key, 0) >= 2:
                         blocked_msg = json.dumps(
                             {
@@ -394,6 +490,18 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                             self.state.last_call_key = call_key
                             self.state.identical_call_streak = 1
 
+                        if read_key:
+                            batch_reads.add(read_key)
+                        elif tc.function.name in MUTATING_TOOLS:
+                            # Intervening Write/Edit invalidates cached Read tracking for the target file
+                            for rk in [
+                                k
+                                for k in list(self.state.recent_read_steps.keys())
+                                if not key_arg or f'"{key_arg}"' in k
+                            ]:
+                                self.state.recent_read_steps.pop(rk, None)
+                            batch_reads.clear()
+
                         prior_fut = in_flight_mutating.get(key_arg) if tc.function.name in MUTATING_TOOLS else None
 
                         def _run_tool_item(tname=tc.function.name, targs=tc.function.arguments, wait_on=prior_fut):
@@ -409,13 +517,17 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 try:
                     for tc, call_key, key_arg, future, precomputed in pending:
                         with trace_span("forge.tool_call", {"tool": tc.function.name, "call_id": tc.id}):
-                            result = precomputed if precomputed is not None else future.result()
+                            raw_result = precomputed if precomputed is not None else future.result()
+                            result = truncate_large_tool_result(tc.function.name, raw_result, max_chars=6000)
 
                         if precomputed is None:
                             if _is_tool_result_failure(result):
                                 self.state.failure_streaks[call_key] = self.state.failure_streaks.get(call_key, 0) + 1
                             else:
                                 self.state.failure_streaks.pop(call_key, None)
+                                if tc.function.name == "Read":
+                                    rk = _normalize_read_key(tc.function.arguments)
+                                    self.state.recent_read_steps[rk] = self.state.step
 
                             err_type = _extract_error_type(result)
                             err_prefix = f"{tc.function.name}:{key_arg}:"

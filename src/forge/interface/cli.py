@@ -22,6 +22,7 @@ load_forge_env()
 
 import builtins
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -50,7 +51,7 @@ _ORIGINAL_INPUT = builtins.input
 _ORIGINAL_PROMPT_ASK_FUNC = getattr(Prompt.ask, "__func__", Prompt.ask)
 
 DEFAULT_MODELS = [
-    "gemini/gemini-2.5-flash",
+    "gemini/gemini-3.5-flash-lite",
 ]
 
 
@@ -153,6 +154,39 @@ def load_custom_slash_command(raw_input: str) -> str | None:
     return None
 
 
+def _prompt_provider_api_key(
+    prov_key: str,
+    info: dict,
+    active_console: Console,
+    env_path: Path | None = None,
+) -> bool:
+    """Prompt for provider API key, accepting any non-empty trimmed key string."""
+    existing = get_provider_key(prov_key)
+    if existing:
+        active_console.print(f"  Existing {info['env']}: [dim]{mask_api_key(existing)}[/dim]")
+        new_key = clean_env_value(
+            prompt_masked_secret(
+                "Press Enter to keep existing key, or paste a new API key to replace: ",
+                active_console=active_console,
+            )
+        )
+        if new_key:
+            save_provider_key(prov_key, new_key, env_path=env_path)
+        return True
+
+    entered = clean_env_value(
+        prompt_masked_secret(
+            f"Enter your {info['label']} API key: ",
+            active_console=active_console,
+        )
+    )
+    if not entered:
+        active_console.print("[yellow]API key not provided; setup cancelled.[/yellow]")
+        return False
+    save_provider_key(prov_key, entered, env_path=env_path)
+    return True
+
+
 def run_model_setup_wizard(
     router: ModelRouter,
     active_console: Console | None = None,
@@ -235,28 +269,8 @@ def run_model_setup_wizard(
         prov_key, info = providers[int(p_choice) - 1]
 
         if info["env"] is not None:
-            existing = get_provider_key(prov_key)
-            if existing:
-                c.print(f"  Existing {info['env']}: [dim]{mask_api_key(existing)}[/dim]")
-                new_key = clean_env_value(
-                    prompt_masked_secret(
-                        "Press Enter to keep existing key, or paste a new API key to replace: ",
-                        active_console=c,
-                    )
-                )
-                if new_key:
-                    save_provider_key(prov_key, new_key, env_path=env_path)
-            else:
-                entered = clean_env_value(
-                    prompt_masked_secret(
-                        f"Enter your {info['label']} API key: ",
-                        active_console=c,
-                    )
-                )
-                if not entered:
-                    c.print("[yellow]API key not provided; setup cancelled.[/yellow]")
-                    return None
-                save_provider_key(prov_key, entered, env_path=env_path)
+            if not _prompt_provider_api_key(prov_key, info, active_console=c, env_path=env_path):
+                return None
 
         models = list(info["models"])
         c.print(f"\n[cyan]Available {info['label']} models:[/cyan]")
@@ -287,6 +301,7 @@ def run_model_setup_wizard(
 
 
 def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> bool:
+    cmd = (cmd or "").strip()
     if cmd == "/cost":
         hit_pct = round(router.cache_tracker.cache_hit_rate * 100, 1)
         console.print(
@@ -435,6 +450,7 @@ def main(
         return
 
     run_hooks("SessionStart", {"headless": headless, "resume": resume, "jsonrpc": jsonrpc})
+    logging.getLogger("crewai.flow.runtime").setLevel(logging.CRITICAL)
     stream_json = output_format.lower() == "stream-json"
 
     router = ModelRouter(
@@ -545,11 +561,18 @@ def main(
 
     if prompt:
         console.print(f"\n[bold cyan]You:[/bold cyan] {prompt}")
-        console.print(f"[bold green]FORGE:[/bold green] {_exec_turn(prompt)}")
+        try:
+            console.print(f"[bold green]FORGE:[/bold green] {_exec_turn(prompt)}")
+        except BudgetExceededError as e:
+            console.print(f"[red]{e}[/red]")
+            return
+        except Exception as e:
+            console.print(f"[red]Error: {e}[/red]")
 
     while True:
         try:
-            user_input = console.input("\n[bold cyan]You > [/bold cyan]").strip()
+            user_input = console.input("\n[bold cyan]You > [/bold cyan]")
+            user_input = user_input.strip()
             if not user_input:
                 continue
             if user_input.lower() in ("exit", "quit"):
@@ -568,6 +591,8 @@ def main(
             break
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted. Type 'exit' to quit.[/yellow]")
+        except Exception as e:
+            console.print(f"[red]Error: {e}[/red]")
 
 
 if __name__ == "__main__":

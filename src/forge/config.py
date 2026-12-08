@@ -7,7 +7,7 @@ PROVIDER_CATALOG: dict[str, dict] = {
         "label": "Google Gemini",
         "env": "GEMINI_API_KEY",
         "models": [
-            "gemini/gemini-2.5-flash",
+            "gemini/gemini-3.5-flash-lite",
             "gemini/gemini-3-flash-preview",
             "gemini/gemini-2.5-pro",
         ],
@@ -335,12 +335,21 @@ def has_any_api_key() -> bool:
 def get_configured_fallback_models(
     exclude: list[str] | None = None,
     active_model: str | None = None,
+    for_rate_limit: bool = False,
 ) -> list[str]:
-    """Return cross-provider fallback models ONLY when FORGE_ALLOW_CROSS_PROVIDER_FALLBACK=1."""
+    """Return cross-provider fallbacks only if opted-in, or same-provider models on 429 rate-limit."""
+    excluded = set(exclude or [])
     if not is_cross_provider_fallback_enabled():
+        if for_rate_limit and active_model:
+            prov = infer_provider_from_model(active_model)
+            if prov in PROVIDER_CATALOG:
+                return [
+                    m
+                    for m in PROVIDER_CATALOG[prov]["models"]
+                    if m not in excluded and m != active_model
+                ]
         return []
 
-    excluded = set(exclude or [])
     models: list[str] = []
     for prov in FALLBACK_PROVIDER_PRIORITY:
         if get_provider_key(prov):

@@ -36,14 +36,14 @@ def test_key_saving_masking_and_model_alias_switching(tmp_path, monkeypatch):
     # Saving Gemini key preserves OPENAI_API_KEY & CUSTOM_VAR in .env and sets FORGE_MODEL
     env_var, rec_model, saved_path = set_provider_api_key("gemini", "AIza123456789xQ")
     assert env_var == "GEMINI_API_KEY"
-    assert rec_model == "gemini/gemini-2.5-flash"
+    assert rec_model == "gemini/gemini-3.5-flash-lite"
     assert saved_path == env_file
     assert os.environ["GEMINI_API_KEY"] == "AIza123456789xQ"
     env_text = env_file.read_text(encoding="utf-8")
     assert "OPENAI_API_KEY=sk-existing1234567890" in env_text
     assert "CUSTOM_VAR=keep_me" in env_text
     assert "GEMINI_API_KEY=AIza123456789xQ" in env_text
-    assert "FORGE_MODEL=gemini/gemini-2.5-flash" in env_text
+    assert "FORGE_MODEL=gemini/gemini-3.5-flash-lite" in env_text
 
     # Slash commands /key and /model via handle_slash_command
     buf = io.StringIO()
@@ -65,7 +65,7 @@ def test_key_saving_masking_and_model_alias_switching(tmp_path, monkeypatch):
     assert "groq/llama-3.3-70b-versatile" in status_out
 
     assert handle_slash_command("/model gemini", router, agent) is True
-    assert router.models[0] == "gemini/gemini-2.5-flash"
+    assert router.models[0] == "gemini/gemini-3.5-flash-lite"
     assert resolve_model_alias("ollama") == "ollama/qwen2.5-coder:7b"
 
     assert handle_slash_command("/model ollama/qwen2.5-coder", router, agent) is True
@@ -108,15 +108,15 @@ def test_router_cross_provider_rate_limit_auto_failover(monkeypatch, capsys):
     monkeypatch.setattr("litellm.completion", fake_completion)
     monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.0005)
 
-    # Start with ONLY openai/gpt-4o-mini configured on router; env fallback discovers gemini/gemini-2.5-flash
+    # Start with ONLY openai/gpt-4o-mini configured on router; env fallback discovers gemini/gemini-3.5-flash-lite
     router = ModelRouter(models=["openai/gpt-4o-mini"], max_retries=2)
     resp = router.chat([{"role": "user", "content": "hi"}])
     assert resp.choices[0].message.content == "Served by Gemini fallback"
-    assert seen_models == ["openai/gpt-4o-mini", "openai/gpt-4o-mini", "gemini/gemini-2.5-flash"]
-    assert router.active_model == "gemini/gemini-2.5-flash"
+    assert seen_models == ["openai/gpt-4o-mini", "openai/gpt-4o-mini", "gemini/gemini-3.5-flash-lite"]
+    assert router.active_model == "gemini/gemini-3.5-flash-lite"
 
     out = capsys.readouterr().out
-    assert "failing over to gemini/gemini-2.5-flash" in out
+    assert "failing over to gemini/gemini-3.5-flash-lite" in out
 
 
 def test_tui_footer_shows_active_model_and_missing_key_tip(monkeypatch):
@@ -563,6 +563,147 @@ def test_prompt_masked_secret_live_asterisks_backspace_and_nontty_safety(monkeyp
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
     monkeypatch.setattr("builtins.input", lambda label="": "sk-fallback-input")
     assert cli_mod.prompt_masked_secret("Enter key: ") == "sk-fallback-input"
+
+
+def test_gemini_35_default_accepts_aiza_and_aq_keys_leading_slash_and_clean_error(tmp_path, monkeypatch):
+    from forge.config import PROVIDER_CATALOG, get_provider_key
+    from forge.interface import cli as cli_mod
+    from forge.policy.permissions import PermissionMode
+    from forge.tools.registry import permission_engine
+
+    # (a) gemini/gemini-3.5-flash-lite is Option 1 and default Gemini model
+    assert PROVIDER_CATALOG["gemini"]["models"] == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3-flash-preview",
+        "gemini/gemini-2.5-pro",
+    ]
+    assert resolve_model_alias("gemini") == "gemini/gemini-3.5-flash-lite"
+
+    # (b) Both AQ.... and AIza... keys are accepted cleanly without warning or re-prompt
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr("forge.config.resolve_writable_env_path", lambda preferred=None: preferred or env_file)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("FORGE_MODEL", raising=False)
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=140, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "console", test_console)
+
+    # First enter an AQ. key -> accepted straight into model menu (select option 1)
+    answers_aq = iter(["1", "  AQ.AbC123StudioToken  ", "1"])
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: next(answers_aq))
+
+    router = ModelRouter(models=get_startup_models())
+    selected_aq = cli_mod.run_model_setup_wizard(router, active_console=test_console, env_path=env_file, allow_resume=False)
+    out_aq = buf.getvalue()
+    assert selected_aq == "gemini/gemini-3.5-flash-lite"
+    assert get_provider_key("gemini") == "AQ.AbC123StudioToken"
+    assert "Warning:" not in out_aq
+    assert router.models == ["gemini/gemini-3.5-flash-lite"]
+
+    # Also verify AIza... key replacement is accepted cleanly into model menu
+    answers_aiza = iter(["1", "AIzaValidStudioKey123", "1"])
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: next(answers_aiza))
+    selected_aiza = cli_mod.run_model_setup_wizard(router, active_console=test_console, env_path=env_file, allow_resume=False)
+    assert selected_aiza == "gemini/gemini-3.5-flash-lite"
+    assert get_provider_key("gemini") == "AIzaValidStudioKey123"
+
+    # (c) Leading whitespace on slash commands (`" /mode accept-edits"`) works directly and in REPL
+    orig_mode = permission_engine.mode
+    try:
+        permission_engine.set_mode(PermissionMode.ASK)
+        agent = AgentLoop(router=router, auto_verify=False)
+        assert handle_slash_command(" /mode accept-edits", router, agent) is True
+        assert permission_engine.mode == PermissionMode.ACCEPT_EDITS
+
+        # (d) REPL strips `" /mode autonomous"` and catches RuntimeError from _exec_turn cleanly back to `You >`
+        buf2 = io.StringIO()
+        test_console2 = Console(file=buf2, width=140, force_terminal=False)
+        monkeypatch.setattr(cli_mod, "console", test_console2)
+        monkeypatch.setattr(cli_mod.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+        monkeypatch.setattr(cli_mod.sys, "stdout", SimpleNamespace(isatty=lambda: False))
+
+        repl_inputs = iter(["  /mode autonomous", "trigger runtime error", "exit"])
+        monkeypatch.setattr(test_console2, "input", lambda *a, **kw: next(repl_inputs))
+        monkeypatch.setattr(
+            cli_mod.AgentLoop,
+            "run_turn",
+            lambda self, p: (_ for _ in ()).throw(RuntimeError("401 Invalid Gemini key")),
+        )
+
+        cli_mod.main(
+            prompt=None,
+            headless=False,
+            output_format="text",
+            resume=False,
+            mcp_server=False,
+            jsonrpc=False,
+            dashboard=False,
+            port=8765,
+            replay=None,
+        )
+        repl_out = buf2.getvalue()
+        assert permission_engine.mode == PermissionMode.AUTONOMOUS
+        assert "Error: 401 Invalid Gemini key" in repl_out
+        assert "Traceback" not in repl_out
+    finally:
+        permission_engine.set_mode(orig_mode)
+
+
+def test_gemini_retry_delay_parsing_same_provider_429_fallback_and_clean_summary(monkeypatch):
+    from forge.orchestrator.router import _parse_retry_after_seconds, _summarize_error
+
+    google_429_body = (
+        'litellm.MidStreamFallbackError: litellm.RateLimitError: vertex_ai_betaException - b\'{\\n'
+        '  "error": {\\n'
+        '    "code": 429,\\n'
+        '    "message": "You exceeded your current quota. Please retry in 37.406928343s.",\\n'
+        '    "status": "RESOURCE_EXHAUSTED",\\n'
+        '    "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}]\\n'
+        '  }\\n}\''
+    )
+    exc_429 = litellm.RateLimitError(message=google_429_body, llm_provider="gemini", model="gemini/gemini-3.5-flash-lite")
+
+    parsed = _parse_retry_after_seconds(exc_429)
+    assert parsed == 37.91
+    summary = _summarize_error(exc_429)
+    assert "You exceeded your current quota" in summary
+    assert len(summary) <= 200
+    assert "\n" not in summary
+
+    # Same-provider 429 fallback moves from gemini-3.5-flash-lite -> gemini-3-flash-preview (never OpenAI)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestKey123")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-never-use-me")
+    monkeypatch.delenv("FORGE_ALLOW_CROSS_PROVIDER_FALLBACK", raising=False)
+    sleeps: list[float] = []
+    monkeypatch.setattr("forge.orchestrator.router.time.sleep", lambda s: sleeps.append(s))
+
+    seen_models: list[str] = []
+
+    def fake_completion(**kwargs):
+        seen_models.append(kwargs["model"])
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise exc_429
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Recovered on Gemini 3 Flash", tool_calls=None))],
+            usage=SimpleNamespace(total_tokens=20, prompt_tokens=10),
+        )
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.0001)
+
+    router = ModelRouter(models=["gemini/gemini-3.5-flash-lite"], strict_provider=True)
+    resp = router.chat([{"role": "user", "content": "hi"}])
+    assert resp.choices[0].message.content == "Recovered on Gemini 3 Flash"
+    assert sleeps == [37.91]
+    assert seen_models == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3-flash-preview",
+    ]
+    assert "openai/gpt-4o-mini" not in seen_models
+
+
 
 
 

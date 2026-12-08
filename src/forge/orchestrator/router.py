@@ -22,7 +22,7 @@ from forge.config import (
 _STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
 _STANDARD_TOOL_CALL_KEYS = {"id", "type", "function"}
 _STANDARD_FUNCTION_KEYS = {"name", "arguments"}
-RATE_LIMIT_BACKOFF_SCHEDULE = (4.0, 8.0, 16.0, 32.0)
+RATE_LIMIT_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0)
 
 
 class BudgetExceededError(Exception):
@@ -40,20 +40,21 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 
 
 def _parse_retry_after_seconds(exc: Exception) -> float | None:
-    """Extract retry-after duration (in seconds) from HTTP headers or error text."""
+    """Extract retry-after duration (in seconds) from HTTP headers, Gemini retryDelay JSON, or error text."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
     if headers is not None and hasattr(headers, "get"):
         raw_hdr = headers.get("retry-after") or headers.get("Retry-After")
         if raw_hdr is not None:
             try:
-                return max(0.1, min(60.0, float(str(raw_hdr).strip())))
+                return max(0.1, min(65.0, float(str(raw_hdr).strip())))
             except ValueError:
                 pass
 
     msg = str(exc)
+    # Match prose hints such as "Please retry in 37.406928343s." or "Retry-After: 5s" or "try again in 12s"
     m = re.search(
-        r"(?:retry[- ]after[:=\s]+|try again in\s+)(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?",
+        r"(?:please\s+retry\s+in|retry[- ]?(?:after|in)|try again in)[:=\s]+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?",
         msg,
         re.IGNORECASE,
     )
@@ -62,8 +63,37 @@ def _parse_retry_after_seconds(exc: Exception) -> float | None:
         unit = (m.group(2) or "s").lower()
         if unit == "ms":
             val /= 1000.0
-        return max(0.1, min(60.0, val))
+        pad = 0.5 if val >= 10.0 else 0.0
+        return max(0.1, min(65.0, round(val + pad, 2)))
+
+    # Match Google RPC JSON `"retryDelay": "37s"`
+    m_json = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)\s*(ms|s)?"', msg, re.IGNORECASE)
+    if m_json:
+        val = float(m_json.group(1))
+        unit = (m_json.group(2) or "s").lower()
+        if unit == "ms":
+            val /= 1000.0
+        pad = 0.5 if val >= 5.0 else 0.0
+        return max(0.1, min(65.0, round(val + pad, 2)))
     return None
+
+
+def _summarize_error(exc: Exception | None, max_len: int = 200) -> str:
+    """Extract a clean single-line error message without dumping multi-line JSON payloads."""
+    if exc is None:
+        return "unknown error"
+    raw = str(exc)
+    # Unwrap JSON `"message": "..."` if present (e.g. Google/OpenAI raw HTTP JSON bodies)
+    msg_match = re.search(r'"message"\s*:\s*"([^"]+)"', raw)
+    if msg_match:
+        extracted = msg_match.group(1).replace("\\n", " ").strip()
+    else:
+        extracted = " ".join(line.strip() for line in raw.splitlines() if line.strip())
+    for prefix in ("litellm.MidStreamFallbackError:", "litellm.RateLimitError:", "vertex_ai_betaException -"):
+        extracted = extracted.replace(prefix, "").strip()
+    if len(extracted) > max_len:
+        extracted = extracted[: max_len - 3].rstrip() + "..."
+    return extracted or type(exc).__name__
 
 
 _NON_RETRYABLE_ERROR_NAMES = frozenset(
@@ -94,11 +124,18 @@ def _is_retryable_error(exc: Exception) -> bool:
         return False
     if _is_rate_limit_error(exc):
         return True
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if type(exc).__name__ in ("APIConnectionError", "ServiceUnavailableError", "InternalServerError", "Timeout"):
+        return True
     msg = str(exc).lower()
     status = getattr(exc, "status_code", None)
     if status in (429, 500, 502, 503, 504):
         return True
-    return any(tok in msg for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "temporarily"))
+    return any(
+        tok in msg
+        for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "timed out", "connection", "temporarily")
+    )
 
 
 def _supports_reasoning_effort(model: str) -> bool:
@@ -206,10 +243,23 @@ def _assemble_stream_response(
     return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
 
 
+def _get_provider_step_delay(model: str) -> float:
+    """Return minimum inter-call spacing (seconds) for free-tier rate-limited providers."""
+    raw = clean_env_value(os.environ.get("FORGE_STEP_DELAY", ""))
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    if (model or "").startswith(("gemini/", "groq/")):
+        return 2.0
+    return 0.0
+
+
 def _format_provider_error_hint(provider: str, model: str, exc: Exception | None) -> str:
-    """Build a clear, provider-specific error explanation without falling back to OpenAI."""
+    """Build a clear, concise provider-specific error explanation without raw JSON noise."""
     prov = provider or infer_provider_from_model(model) or "unknown"
-    short_err = str(exc).splitlines()[0][:180] if exc is not None else "unknown error"
+    short_err = _summarize_error(exc, max_len=200)
     return (
         f"Provider '{prov}' failed on model '{model}' ({short_err}). "
         f"Cross-provider fallback is disabled; check your {prov.upper()} credentials/quota "
@@ -235,6 +285,7 @@ class ModelRouter:
         self.role_models = role_models or self._load_role_models()
         self.strict_provider = strict_provider
         self._disabled_models: set[str] = set()
+        self._last_llm_call_ts: float | None = None
         self.total_tokens = 0
         self.total_cost_usd = 0.0
         self._lock = threading.Lock()
@@ -363,10 +414,20 @@ class ModelRouter:
         while idx < len(candidate_models):
             model = candidate_models[idx]
             self.active_model = model
+            long_wait_used = False
             for attempt in range(self.max_retries):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Cancelled via Esc before LLM request.")
                 try:
+                    min_spacing = _get_provider_step_delay(model)
+                    if min_spacing > 0 and self._last_llm_call_ts is not None:
+                        elapsed = time.monotonic() - self._last_llm_call_ts
+                        remaining = min_spacing - elapsed
+                        if remaining > 0.01:
+                            time.sleep(remaining)
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("Cancelled via Esc during pacing delay.")
+
                     kwargs: dict = {
                         "model": model,
                         "messages": safe_messages,
@@ -386,6 +447,7 @@ class ModelRouter:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
 
+                    self._last_llm_call_ts = time.monotonic()
                     raw_response = litellm.completion(**kwargs)
                     if not hasattr(raw_response, "choices") and hasattr(raw_response, "__iter__"):
                         response = _assemble_stream_response(
@@ -437,7 +499,7 @@ class ModelRouter:
 
                 except Exception as e:
                     last_error = e
-                    short_err = str(e).splitlines()[0][:120]
+                    short_err = _summarize_error(e, max_len=120)
                     if not _is_retryable_error(e):
                         disabled_during_call = True
                         with self._lock:
@@ -449,26 +511,44 @@ class ModelRouter:
                         print(f"  [Router] {model} non-retryable error ({short_err}); disabled for session, failing over")
                         break  # Fail over immediately on non-retryable error
                     if attempt + 1 < self.max_retries:
+                        err_lower = str(e).lower()
+                        if "perday" in err_lower or '"quotavalue": "0"' in err_lower or "limit: 0" in err_lower:
+                            print(f"  [Router] {model} daily/zero quota exhausted ({short_err}); failing over")
+                            break
+                        hint = _parse_retry_after_seconds(e)
+                        if hint is not None and hint >= 15.0:
+                            if long_wait_used:
+                                print(f"  [Router] {model} still rate-limited after waiting ({short_err}); failing over")
+                                break
+                            long_wait_used = True
+                        sched = RATE_LIMIT_BACKOFF_SCHEDULE[min(attempt, len(RATE_LIMIT_BACKOFF_SCHEDULE) - 1)]
+                        delay = hint if hint is not None else round(sched + random.uniform(0, 0.5), 2)
                         if _is_rate_limit_error(e) or getattr(e, "status_code", None) == 503:
-                            hint = _parse_retry_after_seconds(e)
-                            sched = RATE_LIMIT_BACKOFF_SCHEDULE[min(attempt, len(RATE_LIMIT_BACKOFF_SCHEDULE) - 1)]
-                            delay = hint if hint is not None else round(sched + random.uniform(0, 0.5), 2)
                             print(
                                 f"  [Router] {model} rate-limited/transient error; retrying in {delay:.1f}s "
                                 f"(attempt {attempt + 1}/{self.max_retries})..."
                             )
                         else:
-                            delay = (1.5 ** attempt) + random.uniform(0, 0.3)
-                            print(f"  [Router] {model} retry {attempt + 1}/{self.max_retries} in {delay:.1f}s ({short_err})")
+                            print(f"  [Router] {model} temporary error; retry {attempt + 1}/{self.max_retries} in {delay:.1f}s ({short_err})")
                         time.sleep(delay)
+                        # Advance virtual timestamp by `delay` so mocked time tests & retries don't double-sleep
+                        if self._last_llm_call_ts is not None:
+                            self._last_llm_call_ts -= delay
                     else:
                         print(f"  [Router] {model} exhausted {self.max_retries} attempt(s) ({short_err})")
 
-            if allow_cross and last_error is not None and (
-                _is_rate_limit_error(last_error) or _is_non_retryable_model_error(last_error)
+            # Reset spacing tracker when switching to a fallback model
+            self._last_llm_call_ts = None
+
+            if last_error is not None and (
+                _is_rate_limit_error(last_error) or (allow_cross and _is_non_retryable_model_error(last_error))
             ):
                 exclude_set = set(candidate_models) | set(self._disabled_models)
-                for fb_model in get_configured_fallback_models(exclude=list(exclude_set)):
+                for fb_model in get_configured_fallback_models(
+                    exclude=list(exclude_set),
+                    active_model=model,
+                    for_rate_limit=_is_rate_limit_error(last_error),
+                ):
                     if fb_model.startswith("ollama/"):
                         if ollama_ok is None:
                             ollama_ok = _is_ollama_available()
@@ -488,4 +568,4 @@ class ModelRouter:
         failed_prov = infer_provider_from_model(failed_model) or "unknown"
         hint = _format_provider_error_hint(failed_prov, failed_model, last_error)
         print(f"  [Router] {hint}")
-        raise RuntimeError(f"All providers failed. {hint} Last error: {last_error}")
+        raise RuntimeError(f"All providers failed. {hint}")
