@@ -40,15 +40,15 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
             commands.append({"stage": "typecheck", "command": "mypy src"})
         venv_py = _resolve_venv_python(root)
         if has_uv_lock and shutil.which("uv"):
-            test_cmd = "uv run python -m pytest -v"
+            test_cmd = "uv run python -m pytest -x -q --tb=short"
         elif venv_py is not None:
-            test_cmd = f'"{venv_py}" -m pytest -v'
+            test_cmd = f'"{venv_py}" -m pytest -x -q --tb=short'
         elif has_uv_lock or has_venv:
-            test_cmd = f"{py} -m pytest -v"
+            test_cmd = f"{py} -m pytest -x -q --tb=short"
         elif shutil.which("pytest"):
-            test_cmd = "python -m pytest -v"
+            test_cmd = "python -m pytest -x -q --tb=short"
         else:
-            test_cmd = f"{py} -m pytest -v"
+            test_cmd = f"{py} -m pytest -x -q --tb=short"
         commands.append({"stage": "test", "command": test_cmd})
 
     if (root / "package.json").exists():

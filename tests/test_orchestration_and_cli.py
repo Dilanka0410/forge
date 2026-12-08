@@ -196,7 +196,7 @@ def test_agent_defaults_verify_uv_venv_and_fix_tests_command(tmp_path, monkeypat
     (proj_uv / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/uv" if cmd == "uv" else None)
     uv_cmds = detect_verification_commands(proj_uv)
-    assert any(c["stage"] == "test" and c["command"] == "uv run python -m pytest -v" for c in uv_cmds)
+    assert any(c["stage"] == "test" and c["command"] == "uv run python -m pytest -x -q --tb=short" for c in uv_cmds)
 
     proj_venv = tmp_path / "proj_venv"
     (proj_venv / ".venv" / "Scripts").mkdir(parents=True)
@@ -205,13 +205,13 @@ def test_agent_defaults_verify_uv_venv_and_fix_tests_command(tmp_path, monkeypat
     venv_py.write_text("", encoding="utf-8")
     monkeypatch.setattr("shutil.which", lambda cmd: None)
     venv_cmds = detect_verification_commands(proj_venv)
-    assert any(c["stage"] == "test" and f'"{venv_py}" -m pytest -v' == c["command"] for c in venv_cmds)
+    assert any(c["stage"] == "test" and f'"{venv_py}" -m pytest -x -q --tb=short' == c["command"] for c in venv_cmds)
 
     proj_py = tmp_path / "proj_py"
     (proj_py / "tests").mkdir(parents=True)
     monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/pytest" if cmd == "pytest" else None)
     py_cmds = detect_verification_commands(proj_py)
-    assert any(c["stage"] == "test" and c["command"] == "python -m pytest -v" for c in py_cmds)
+    assert any(c["stage"] == "test" and c["command"] == "python -m pytest -x -q --tb=short" for c in py_cmds)
 
     # 3. ShellSession Windows paths, persistent venv activation, and non-interactive stdin
     sess = ShellSession(root=proj_venv)

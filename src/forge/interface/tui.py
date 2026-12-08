@@ -174,10 +174,12 @@ class StreamingTUI:
                 self._max_steps = int(payload.get("max_steps") or self._max_steps)
 
             if event_type == "step_start":
+                self._latest_output = ""
                 self._status_line = f"Step {self._step}/{self._max_steps}..."
             elif event_type == "llm_usage":
                 pass
             elif event_type == "assistant_delta":
+                self._latest_output = ""
                 self._assistant_buf.append(payload.get("delta", ""))
                 self._status_line = "Streaming response..."
             elif event_type == "tool_call":

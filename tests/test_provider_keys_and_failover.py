@@ -66,7 +66,7 @@ def test_key_saving_masking_and_model_alias_switching(tmp_path, monkeypatch):
 
     assert handle_slash_command("/model gemini", router, agent) is True
     assert router.models[0] == "gemini/gemini-2.5-flash"
-    assert resolve_model_alias("ollama") == "ollama/llama3.2"
+    assert resolve_model_alias("ollama") == "ollama/qwen2.5-coder:7b"
 
     assert handle_slash_command("/model ollama/qwen2.5-coder", router, agent) is True
     assert router.models[0] == "ollama/qwen2.5-coder"
@@ -129,3 +129,72 @@ def test_tui_footer_shows_active_model_and_missing_key_tip(monkeypatch):
     tui.on_event("llm_usage", {"step": 1, "max_steps": 40, "tokens": 1240, "cost_usd": 0.00012, "model": "gemini/gemini-2.5-flash"})
     panel = tui.render_panel()
     assert "Model: gemini-2.5-flash | Tokens: 1240 | Cost: $0.00012" in str(panel.subtitle)
+
+
+def test_interactive_provider_key_model_wizard_and_canonical_helpers(tmp_path, monkeypatch):
+    from forge.config import (
+        PROVIDER_CATALOG,
+        get_canonical_env_path,
+        get_provider_key,
+        save_active_model,
+        save_provider_key,
+    )
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("KEEP_ME=1\n", encoding="utf-8")
+    monkeypatch.setattr("forge.config.resolve_writable_env_path", lambda preferred=None: preferred or env_file)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("FORGE_MODEL", raising=False)
+
+    assert get_canonical_env_path().name == ".env"
+    assert set(PROVIDER_CATALOG.keys()) == {"gemini", "openai", "groq", "anthropic", "ollama"}
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=120, force_terminal=False)
+    monkeypatch.setattr("forge.interface.cli.console", test_console)
+
+    router = ModelRouter(models=get_startup_models())
+    agent = AgentLoop(router=router, auto_verify=False)
+
+    # 1. Run `/model` (no args): select 1 (Gemini) -> paste key -> select 2 (gemini-2.5-pro)
+    answers = iter(["1", "AIzaWizardKey123xyz", "2"])
+    monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers))
+    assert handle_slash_command("/model", router, agent) is True
+    assert get_provider_key("gemini") == "AIzaWizardKey123xyz"
+    assert os.environ["FORGE_MODEL"] == "gemini/gemini-2.5-pro"
+    assert router.active_model == "gemini/gemini-2.5-pro"
+    assert "✔ Active Provider: Google Gemini | Model: gemini/gemini-2.5-pro" in buf.getvalue()
+    env_txt = env_file.read_text(encoding="utf-8")
+    assert "KEEP_ME=1" in env_txt
+    assert "GEMINI_API_KEY=AIzaWizardKey123xyz" in env_txt
+    assert "FORGE_MODEL=gemini/gemini-2.5-pro" in env_txt
+
+    # /key status shows masked key immediately
+    assert handle_slash_command("/key", router, agent) is True
+    assert "AIza****xyz" in buf.getvalue()
+
+    # 2. Run `/setup`: keep existing key (""), choose custom model string (3 -> "gemini/gemini-2.5-flash-lite")
+    answers2 = iter(["1", "", "3", "gemini/gemini-2.5-flash-lite"])
+    monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers2))
+    assert handle_slash_command("/setup", router, agent) is True
+    assert get_provider_key("gemini") == "AIzaWizardKey123xyz"
+    assert router.active_model == "gemini/gemini-2.5-flash-lite"
+
+    # 3. Select Ollama (5): skips API key prompt and selects ollama/qwen2.5-coder:7b
+    answers3 = iter(["5", "1"])
+    monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers3))
+    assert handle_slash_command("/setup", router, agent) is True
+    assert router.active_model == "ollama/qwen2.5-coder:7b"
+
+    # 4. Direct helper checks & EOFError non-TTY safety
+    save_provider_key("openai", "sk-direct-12345678", env_path=env_file)
+    assert get_provider_key("openai") == "sk-direct-12345678"
+    assert save_active_model("groq", router=router, env_path=env_file) == "groq/llama-3.3-70b-versatile"
+
+    monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: (_ for _ in ()).throw(EOFError()))
+    assert handle_slash_command("/setup", router, agent) is True
+    assert "Setup cancelled" in buf.getvalue()
+

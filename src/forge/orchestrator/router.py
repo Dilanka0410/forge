@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 from forge.sandbox.guard import redact_structure
 from forge.context.loader import PromptCacheTracker, count_exact_tokens
@@ -65,6 +66,92 @@ def _is_retryable_error(exc: Exception) -> bool:
     if status in (429, 500, 502, 503, 504):
         return True
     return any(tok in msg for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "temporarily"))
+
+
+def _assemble_stream_response(
+    stream_iter,
+    on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+):
+    """Consume a LiteLLM streaming iterator, stream text tokens live, and assemble tool_calls."""
+    content_parts: list[str] = []
+    tc_map: dict[int, dict] = {}
+    usage = None
+
+    for chunk in stream_iter:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Cancelled via Esc during LLM stream.")
+        if getattr(chunk, "usage", None) is not None:
+            usage = chunk.usage
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+
+        c_delta = getattr(delta, "content", None)
+        if isinstance(c_delta, str) and c_delta:
+            content_parts.append(c_delta)
+            if on_token is not None:
+                on_token(c_delta)
+
+        tc_deltas = getattr(delta, "tool_calls", None)
+        if tc_deltas:
+            for tc_d in tc_deltas:
+                idx = int(getattr(tc_d, "index", 0) or 0)
+                entry = tc_map.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "name": "", "arguments": []},
+                )
+                if getattr(tc_d, "id", None):
+                    entry["id"] = tc_d.id
+                if getattr(tc_d, "type", None):
+                    entry["type"] = tc_d.type
+                fn_d = getattr(tc_d, "function", None)
+                if fn_d is not None:
+                    if getattr(fn_d, "name", None):
+                        entry["name"] += fn_d.name
+                    if getattr(fn_d, "arguments", None):
+                        entry["arguments"].append(fn_d.arguments)
+
+    content_str = "".join(content_parts)
+    ordered_indices = sorted(tc_map.keys())
+    tool_calls_objs = []
+    tool_calls_dicts = []
+    for idx in ordered_indices:
+        raw = tc_map[idx]
+        tc_id = raw["id"] or f"call_{idx}"
+        tc_type = raw["type"] or "function"
+        fn_name = raw["name"]
+        fn_args = "".join(raw["arguments"])
+        tool_calls_objs.append(
+            SimpleNamespace(
+                id=tc_id,
+                type=tc_type,
+                function=SimpleNamespace(name=fn_name, arguments=fn_args),
+            )
+        )
+        tool_calls_dicts.append(
+            {
+                "id": tc_id,
+                "type": tc_type,
+                "function": {"name": fn_name, "arguments": fn_args},
+            }
+        )
+
+    def _model_dump():
+        payload: dict = {"role": "assistant", "content": content_str}
+        if tool_calls_dicts:
+            payload["tool_calls"] = tool_calls_dicts
+        return payload
+
+    msg = SimpleNamespace(
+        content=content_str,
+        tool_calls=tool_calls_objs or None,
+        model_dump=_model_dump,
+    )
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
 
 
 class ModelRouter:
@@ -157,6 +244,7 @@ class ModelRouter:
 
         import litellm
         litellm.suppress_debug_info = True
+        litellm.drop_params = True
 
         safe_messages = self._sanitize_messages(messages)
         chosen = preferred_model or (self.get_model_for_role(role) if role else None)
@@ -172,17 +260,32 @@ class ModelRouter:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Cancelled via Esc before LLM request.")
                 try:
-                    kwargs: dict = {"model": model, "messages": safe_messages, "timeout": 30}
+                    kwargs: dict = {
+                        "model": model,
+                        "messages": safe_messages,
+                        "timeout": 30,
+                        "stream": True,
+                        "reasoning_effort": "low",
+                    }
+                    if model.startswith("gemini/"):
+                        kwargs["thinking"] = {"type": "enabled", "budget_tokens": 512}
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
 
-                    response = litellm.completion(**kwargs)
-
-                    if on_token is not None:
-                        content = getattr(response.choices[0].message, "content", None)
-                        if isinstance(content, str) and content:
-                            on_token(content)
+                    raw_response = litellm.completion(**kwargs)
+                    if not hasattr(raw_response, "choices") and hasattr(raw_response, "__iter__"):
+                        response = _assemble_stream_response(
+                            raw_response,
+                            on_token=on_token,
+                            cancel_event=cancel_event,
+                        )
+                    else:
+                        response = raw_response
+                        if on_token is not None:
+                            content = getattr(response.choices[0].message, "content", None)
+                            if isinstance(content, str) and content:
+                                on_token(content)
 
                     usage = getattr(response, "usage", None)
                     toks = getattr(usage, "total_tokens", 0) if usage else 0

@@ -132,10 +132,15 @@ def _extract_error_type(result_str: str) -> str | None:
     return None
 
 
-def prune_old_tool_outputs(messages: list[dict], keep_recent: int = 4, max_chars: int = 200) -> int:
-    """Keep only the most recent `keep_recent` tool outputs in full; compress older ones to <= 200 chars."""
+def prune_old_tool_outputs(
+    messages: list[dict],
+    keep_recent: int = 2,
+    max_chars: int = 100,
+    recent_max_chars: int = 1800,
+) -> int:
+    """Keep the last `keep_recent` tool outputs (capped at `recent_max_chars`); compress older ones to 1 line <= `max_chars`."""
     tool_indices = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool"]
-    if len(tool_indices) <= keep_recent:
+    if not tool_indices:
         return 0
 
     tc_id_to_name: dict[str, str] = {}
@@ -148,13 +153,26 @@ def prune_old_tool_outputs(messages: list[dict], keep_recent: int = 4, max_chars
                         tc_id_to_name[str(tc["id"])] = str(fn["name"])
 
     pruned = 0
-    for idx in tool_indices[:-keep_recent]:
+    recent_slice = tool_indices[-keep_recent:] if keep_recent > 0 else []
+    older_slice = tool_indices[:-keep_recent] if keep_recent > 0 else tool_indices
+
+    for idx in recent_slice:
+        content = str(messages[idx].get("content") or "")
+        if len(content) > recent_max_chars:
+            cap_note = "\n... [capped]"
+            messages[idx] = {**messages[idx], "content": content[: max(0, recent_max_chars - len(cap_note))] + cap_note}
+            pruned += 1
+
+    for idx in older_slice:
         content = str(messages[idx].get("content") or "")
         if len(content) > max_chars and "[pruned earlier " not in content:
             tname = tc_id_to_name.get(str(messages[idx].get("tool_call_id") or ""), "tool")
             suffix = f" ... [pruned earlier {tname} output]"
+            if len(suffix) >= max_chars:
+                suffix = " ... [pruned]"
             keep_len = max(0, max_chars - len(suffix))
-            messages[idx] = {**messages[idx], "content": f"{content[:keep_len].rstrip()}{suffix}"}
+            one_line = " ".join(content.split())
+            messages[idx] = {**messages[idx], "content": f"{one_line[:keep_len].rstrip()}{suffix}"}
             pruned += 1
     return pruned
 
@@ -273,17 +291,14 @@ class AgentTurnFlow(Flow[TurnFlowState]):
             },
         )
 
-        # Prune older tool outputs before token checks & LLM call to prevent TPM spikes
-        prune_old_tool_outputs(self.agent.messages, keep_recent=4, max_chars=200)
+        # Prune older tool outputs before token checks & LLM call to minimize TTFT
+        prune_old_tool_outputs(self.agent.messages, keep_recent=2, max_chars=100, recent_max_chars=1800)
 
         # Mid-turn auto-compaction check (FR-08)
         if should_auto_compact(self.agent.messages):
             self.agent.messages = compact_messages(self.agent.messages, self.agent.router)
             self.agent._emit_event("compaction", {"message_count": len(self.agent.messages)})
             append_transcript("compaction", {"message_count": len(self.agent.messages)})
-
-        if self.state.step > 1 and not self.esc.interrupted.is_set():
-            time.sleep(0.6)
 
         import inspect
         schemas = get_all_tool_schemas()
@@ -330,8 +345,9 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                 if not self.agent.stream_json and self.agent.on_event is None:
                     print(f"  [Tool Call] {tc.function.name}({tc.function.arguments})")
 
-            with ThreadPoolExecutor() as pool:
+            with ThreadPoolExecutor(max_workers=4) as pool:
                 pending = []
+                in_flight_mutating: dict[str, object] = {}
                 for tc in msg.tool_calls:
                     call_key = _normalize_tool_call_key(tc.function.name, tc.function.arguments)
                     key_arg = _extract_key_arg(tc.function.arguments)
@@ -377,7 +393,17 @@ class AgentTurnFlow(Flow[TurnFlowState]):
                         else:
                             self.state.last_call_key = call_key
                             self.state.identical_call_streak = 1
-                        fut = pool.submit(execute_tool, tc.function.name, tc.function.arguments, self.esc.interrupted)
+
+                        prior_fut = in_flight_mutating.get(key_arg) if tc.function.name in MUTATING_TOOLS else None
+
+                        def _run_tool_item(tname=tc.function.name, targs=tc.function.arguments, wait_on=prior_fut):
+                            if wait_on is not None:
+                                wait_on.result()
+                            return execute_tool(tname, targs, self.esc.interrupted)
+
+                        fut = pool.submit(_run_tool_item)
+                        if tc.function.name in MUTATING_TOOLS and key_arg:
+                            in_flight_mutating[key_arg] = fut
                         pending.append((tc, call_key, key_arg, fut, None))
 
                 try:

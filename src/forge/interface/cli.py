@@ -1,9 +1,13 @@
 from forge.config import (
+    PROVIDER_CATALOG,
     get_configured_providers,
+    get_provider_key,
     get_startup_models,
     has_any_api_key,
     load_forge_env,
     mask_api_key,
+    save_active_model,
+    save_provider_key,
     set_active_model,
     set_provider_api_key,
 )
@@ -11,10 +15,12 @@ from forge.config import (
 load_forge_env()
 
 import json
+import os
 import sys
 from pathlib import Path
 import typer
 from rich.console import Console
+from rich.prompt import Prompt
 from forge.orchestrator.router import ModelRouter, BudgetExceededError
 from forge.orchestrator.loop import AgentLoop
 from forge.orchestrator.verify import run_self_verification
@@ -54,6 +60,77 @@ def load_custom_slash_command(raw_input: str) -> str | None:
                 rendered = rendered.replace(f"${idx}", arg)
             return rendered
     return None
+
+
+def run_model_setup_wizard(
+    router: ModelRouter,
+    active_console: Console | None = None,
+    env_path: Path | None = None,
+) -> str | None:
+    """Interactive Provider -> API Key -> Model selection wizard."""
+    c = active_console or console
+    providers = list(PROVIDER_CATALOG.items())
+    c.print("\n[bold cyan]FORGE Provider & Model Setup[/bold cyan]")
+    for idx, (_key, info) in enumerate(providers, start=1):
+        c.print(f"  {idx}. {info['label']}")
+
+    try:
+        p_choice = Prompt.ask(
+            "Select provider",
+            choices=[str(i) for i in range(1, len(providers) + 1)],
+            default="1",
+            console=c,
+        )
+        prov_key, info = providers[int(p_choice) - 1]
+
+        if info["env"] is not None:
+            existing = get_provider_key(prov_key)
+            if existing:
+                c.print(f"  Existing {info['env']}: [dim]{mask_api_key(existing)}[/dim]")
+                new_key = Prompt.ask(
+                    "Press Enter to keep existing key, or paste a new API key to replace",
+                    default="",
+                    password=True,
+                    show_default=False,
+                    console=c,
+                ).strip()
+                if new_key:
+                    save_provider_key(prov_key, new_key, env_path=env_path)
+            else:
+                entered = Prompt.ask(
+                    f"Enter your {info['label']} API key",
+                    password=True,
+                    console=c,
+                ).strip()
+                if not entered:
+                    c.print("[yellow]API key not provided; setup cancelled.[/yellow]")
+                    return None
+                save_provider_key(prov_key, entered, env_path=env_path)
+
+        models = list(info["models"])
+        c.print(f"\n[cyan]Available {info['label']} models:[/cyan]")
+        for idx, model_id in enumerate(models, start=1):
+            c.print(f"  {idx}. {model_id}")
+        custom_idx = len(models) + 1
+        c.print(f"  {custom_idx}. Custom model string")
+
+        m_choice = Prompt.ask(
+            "Select model",
+            choices=[str(i) for i in range(1, custom_idx + 1)],
+            default="1",
+            console=c,
+        )
+        if int(m_choice) <= len(models):
+            selected_model = models[int(m_choice) - 1]
+        else:
+            selected_model = Prompt.ask("Enter custom model ID", default=models[0], console=c).strip()
+
+        active = save_active_model(selected_model, router=router, env_path=env_path)
+        c.print(f"[green]✔ Active Provider: {info['label']} | Model: {active}[/green]")
+        return active
+    except (EOFError, KeyboardInterrupt):
+        c.print("\n[yellow]Setup cancelled.[/yellow]")
+        return None
 
 
 def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> bool:
@@ -137,6 +214,10 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
         console.print("[yellow]Usage: /key <provider> <api_key> | /key status[/yellow]")
         return True
 
+    if cmd == "/setup":
+        run_model_setup_wizard(router, active_console=console)
+        return True
+
     if cmd == "/model" or cmd.startswith("/model "):
         parts = cmd.split(maxsplit=1)
         if len(parts) == 2 and parts[1].strip():
@@ -146,11 +227,7 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
             except ValueError as e:
                 console.print(f"[red]{e}[/red]")
         else:
-            active = getattr(router, "active_model", None) or (router.models[0] if router.models else "none")
-            console.print(
-                f"[cyan]Active model: {active} | "
-                f"Aliases: gemini, openai, groq, anthropic, ollama[/cyan]"
-            )
+            run_model_setup_wizard(router, active_console=console)
         return True
 
     if cmd.startswith("/mode"):
@@ -289,9 +366,11 @@ def main(
 
     console.print(
         "[bold green]FORGE Interactive Mode[/bold green] "
-        "(Commands: '/key', '/model', '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
+        "(Commands: '/setup', '/key', '/model', '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
     )
-    if not has_any_api_key():
+    if sys.stdin and sys.stdin.isatty() and not has_any_api_key() and not os.environ.get("FORGE_MODEL", "").strip():
+        run_model_setup_wizard(router, active_console=console)
+    elif not has_any_api_key():
         console.print("[yellow]No API key found. Run '/key gemini <YOUR_KEY>' or '/key openai <YOUR_KEY>' to get started.[/yellow]")
 
     def _exec_turn(p_text: str) -> str:

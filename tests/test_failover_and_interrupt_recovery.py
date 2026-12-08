@@ -245,10 +245,10 @@ def test_verify_project_python_m_pytest_and_pythonpath_import(tmp_path, monkeypa
     )
     (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
 
-    # Detection emits `uv run python -m pytest -v` when uv.lock + uv present
+    # Detection emits `uv run python -m pytest -x -q --tb=short` when uv.lock + uv present
     (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/uv" if cmd == "uv" else None)
-    assert any(c["command"] == "uv run python -m pytest -v" for c in detect_verification_commands(tmp_path))
+    assert any(c["command"] == "uv run python -m pytest -x -q --tb=short" for c in detect_verification_commands(tmp_path))
 
     # Execution with current python executable sets PYTHONPATH=. so `from app.main import app` succeeds
     (tmp_path / "uv.lock").unlink()
@@ -257,7 +257,7 @@ def test_verify_project_python_m_pytest_and_pythonpath_import(tmp_path, monkeypa
     report = run_self_verification()
     assert report["all_passed"] is True
     assert report["status"] == "green"
-    assert any("-m pytest -v" in r["command"] and r["exit_code"] == 0 for r in report["results"])
+    assert any("-m pytest -x -q --tb=short" in r["command"] and r["exit_code"] == 0 for r in report["results"])
 
 
 def test_agent_loop_prompt_contains_autonomous_and_webapp_blueprint():
@@ -705,7 +705,7 @@ def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
         assert "[pruned earlier" not in msgs[idx]["content"]
         assert len(msgs[idx]["content"]) > 500
 
-    # 2. AgentLoop runs prune_old_tool_outputs and 0.6s pacing on multi-step turns
+    # 2. AgentLoop runs prune_old_tool_outputs(keep_recent=2) with no artificial sleep pacing
     router = ModelRouter(models=["mock/model"])
     sleeps: list[float] = []
     monkeypatch.setattr("forge.orchestrator.loop.time.sleep", lambda s: sleeps.append(s))
@@ -743,15 +743,15 @@ def test_prune_old_tool_outputs_and_step_pacing(tmp_path, monkeypatch):
     monkeypatch.setattr("forge.orchestrator.loop.execute_tool", lambda *a, **kw: json.dumps({"ok": True}))
 
     loop = AgentLoop(router=router, auto_verify=False)
-    # Pre-seed 4 old oversized tool outputs so step 2 has 5 total (>4)
+    # Pre-seed 4 old oversized tool outputs so step 2 has 5 total (>2 kept)
     for i in range(4):
         loop.messages.append({"role": "tool", "tool_call_id": f"old_{i}", "content": f"old_{i}_" + ("y" * 400)})
 
     assert loop.run_turn("Proceed") == "Done after pruning"
-    assert 0.6 in sleeps
+    assert sleeps == []
     pruned_in_step2 = [m for m in seen_msgs_step2 if m.get("role") == "tool" and "[pruned earlier " in str(m.get("content", ""))]
-    assert len(pruned_in_step2) == 1
-    assert pruned_in_step2[0]["tool_call_id"] == "old_0"
+    assert len(pruned_in_step2) == 3
+    assert [m["tool_call_id"] for m in pruned_in_step2] == ["old_0", "old_1", "old_2"]
 
 
 def test_tui_descriptive_labels_live_progress_todos_and_completion_banner(tmp_path, monkeypatch):
@@ -876,6 +876,188 @@ def test_tui_descriptive_labels_live_progress_todos_and_completion_banner(tmp_pa
     assert "step_start" in event_types
     assert "llm_usage" in event_types
     assert "turn_complete" in event_types
+
+
+def test_router_streaming_chunk_assembly_and_low_reasoning_params(monkeypatch):
+    from types import SimpleNamespace
+    from forge.orchestrator.router import ModelRouter
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaDummyGeminiKey12345")
+    captured_kwargs = {}
+    streamed_tokens: list[str] = []
+
+    def fake_completion(**kwargs):
+        captured_kwargs.update(kwargs)
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello ", tool_calls=None))],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content="world!",
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id="call_stream_1",
+                                    type="function",
+                                    function=SimpleNamespace(name="Read", arguments='{"path": '),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id=None,
+                                    type=None,
+                                    function=SimpleNamespace(name=None, arguments='"main.py"}'),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=15, completion_tokens=7, total_tokens=22),
+            ),
+        ]
+        return iter(chunks)
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+
+    router = ModelRouter(models=["gemini/gemini-2.5-flash"])
+    resp = router.chat(
+        [{"role": "user", "content": "Read main.py"}],
+        on_token=lambda tok: streamed_tokens.append(tok),
+    )
+
+    assert captured_kwargs["stream"] is True
+    assert captured_kwargs["reasoning_effort"] == "low"
+    assert captured_kwargs["thinking"] == {"type": "enabled", "budget_tokens": 512}
+    assert streamed_tokens == ["Hello ", "world!"]
+    msg = resp.choices[0].message
+    assert msg.content == "Hello world!"
+    assert len(msg.tool_calls) == 1
+    assert msg.tool_calls[0].id == "call_stream_1"
+    assert msg.tool_calls[0].function.name == "Read"
+    assert msg.tool_calls[0].function.arguments == '{"path": "main.py"}'
+    assert resp.usage.total_tokens == 22
+
+
+def test_parallel_multi_tool_execution_and_aggressive_pruning(tmp_path, monkeypatch):
+    import threading
+    import time as real_time
+    from types import SimpleNamespace
+    from forge.orchestrator.loop import AgentLoop, prune_old_tool_outputs
+    from forge.orchestrator.router import ModelRouter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.sandbox.guard.WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr("forge.state.session.SESSION_FILE", tmp_path / ".forge" / "last_session.json")
+    monkeypatch.setattr("forge.state.checkpoints.TURN_ARCHIVE_FILE", tmp_path / ".forge" / "turns.json")
+    monkeypatch.setattr("forge.orchestrator.loop.TELEMETRY_FILE", tmp_path / ".forge" / "telemetry.jsonl")
+    monkeypatch.setattr("forge.state.telemetry.TRANSCRIPT_FILE", tmp_path / ".forge" / "transcript.jsonl")
+
+    # 1. Aggressive pruning defaults: keep_recent=2, single-line <=100 chars for older, 1800-char cap for recent
+    msgs = [{"role": "system", "content": "sys"}]
+    for i in range(4):
+        msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": f"line1_{i}\nline2_{i}_" + ("z" * 2500)})
+
+    pruned = prune_old_tool_outputs(msgs)
+    assert pruned == 4
+    assert len(msgs[1]["content"]) <= 100
+    assert "\n" not in msgs[1]["content"]
+    assert "[pruned earlier tool output]" in msgs[1]["content"]
+    assert len(msgs[2]["content"]) <= 100
+    assert len(msgs[3]["content"]) <= 1800
+    assert msgs[3]["content"].endswith("[capped]")
+    assert len(msgs[4]["content"]) <= 1800
+    assert msgs[4]["content"].endswith("[capped]")
+
+    # 2. Parallel non-conflicting tools vs serialized conflicting writes
+    router = ModelRouter(models=["mock/model"])
+    step = {"n": 0}
+
+    def fake_chat(call_msgs, tools=None, **kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            tcs = [
+                SimpleNamespace(id="tc_a", function=SimpleNamespace(name="Read", arguments='{"path": "a.py"}')),
+                SimpleNamespace(id="tc_b", function=SimpleNamespace(name="Read", arguments='{"path": "b.py"}')),
+                SimpleNamespace(id="tc_w1", function=SimpleNamespace(name="Write", arguments='{"path": "same.py", "content": "1"}')),
+                SimpleNamespace(id="tc_w2", function=SimpleNamespace(name="Write", arguments='{"path": "same.py", "content": "2"}')),
+            ]
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="",
+                            tool_calls=tcs,
+                            model_dump=lambda: {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                                    }
+                                    for tc in tcs
+                                ],
+                            },
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(total_tokens=15),
+            )
+        return _mock_text_response("Parallel tools complete")
+
+    monkeypatch.setattr(router, "chat", fake_chat)
+
+    lock = threading.Lock()
+    active_reads = {"cur": 0, "max": 0}
+    active_same_writes = {"cur": 0, "max": 0}
+    write_sequence: list[str] = []
+
+    def fake_execute(name, raw_args, *args, **kw):
+        parsed_args = json.loads(raw_args)
+        path = parsed_args["path"]
+        if name == "Read":
+            with lock:
+                active_reads["cur"] += 1
+                active_reads["max"] = max(active_reads["max"], active_reads["cur"])
+            real_time.sleep(0.05)
+            with lock:
+                active_reads["cur"] -= 1
+            return json.dumps({"ok": True, "path": path})
+        with lock:
+            active_same_writes["cur"] += 1
+            active_same_writes["max"] = max(active_same_writes["max"], active_same_writes["cur"])
+            write_sequence.append(parsed_args["content"])
+        real_time.sleep(0.03)
+        with lock:
+            active_same_writes["cur"] -= 1
+        return json.dumps({"ok": True, "path": path, "content": parsed_args["content"]})
+
+    monkeypatch.setattr("forge.orchestrator.loop.execute_tool", fake_execute)
+
+    loop = AgentLoop(router=router, auto_verify=False)
+    assert loop.run_turn("Run tools") == "Parallel tools complete"
+    assert active_reads["max"] >= 2
+    assert active_same_writes["max"] == 1
+    assert write_sequence == ["1", "2"]
+    tool_msgs = [m for m in loop.messages if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["tc_a", "tc_b", "tc_w1", "tc_w2"]
+
 
 
 
