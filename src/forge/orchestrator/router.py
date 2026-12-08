@@ -1,14 +1,22 @@
 import json
+import logging
+import os
 import random
 import re
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 from forge.sandbox.guard import redact_structure
 from forge.context.loader import PromptCacheTracker, count_exact_tokens
-from forge.config import get_configured_fallback_models
+from forge.config import (
+    clean_env_value,
+    get_configured_fallback_models,
+    infer_provider_from_model,
+    is_cross_provider_fallback_enabled,
+)
 
 
 _STANDARD_MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name"}
@@ -58,7 +66,32 @@ def _parse_retry_after_seconds(exc: Exception) -> float | None:
     return None
 
 
+_NON_RETRYABLE_ERROR_NAMES = frozenset(
+    {
+        "NotFoundError",
+        "AuthenticationError",
+        "BadRequestError",
+        "PermissionDeniedError",
+        "UnprocessableEntityError",
+    }
+)
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+
+
+def _is_non_retryable_model_error(exc: Exception) -> bool:
+    """Return True when the error indicates an invalid/auth/missing model rather than transient failure."""
+    if type(exc).__name__ in _NON_RETRYABLE_ERROR_NAMES:
+        return True
+    if getattr(exc, "status_code", None) in _NON_RETRYABLE_STATUS_CODES:
+        return True
+    return not _is_retryable_error(exc)
+
+
 def _is_retryable_error(exc: Exception) -> bool:
+    if type(exc).__name__ in _NON_RETRYABLE_ERROR_NAMES:
+        return False
+    if getattr(exc, "status_code", None) in _NON_RETRYABLE_STATUS_CODES:
+        return False
     if _is_rate_limit_error(exc):
         return True
     msg = str(exc).lower()
@@ -66,6 +99,25 @@ def _is_retryable_error(exc: Exception) -> bool:
     if status in (429, 500, 502, 503, 504):
         return True
     return any(tok in msg for tok in ("429", "rate limit", "500", "502", "503", "504", "timeout", "temporarily"))
+
+
+def _supports_reasoning_effort(model: str) -> bool:
+    """Pass reasoning_effort only for reasoning-capable model families (o1, o3, gpt-5, gemini-2.5)."""
+    m = (model or "").lower()
+    if "gpt-4o" in m:
+        return False
+    return any(tok in m for tok in ("o1", "o3", "gpt-5", "gemini-2.5"))
+
+
+def _is_ollama_available() -> bool:
+    """Return True if OLLAMA_API_BASE is set or http://localhost:11434 responds within 0.2s."""
+    if clean_env_value(os.environ.get("OLLAMA_API_BASE")):
+        return True
+    try:
+        with urllib.request.urlopen("http://localhost:11434", timeout=0.2):
+            return True
+    except Exception:
+        return False
 
 
 def _assemble_stream_response(
@@ -154,8 +206,19 @@ def _assemble_stream_response(
     return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
 
 
+def _format_provider_error_hint(provider: str, model: str, exc: Exception | None) -> str:
+    """Build a clear, provider-specific error explanation without falling back to OpenAI."""
+    prov = provider or infer_provider_from_model(model) or "unknown"
+    short_err = str(exc).splitlines()[0][:180] if exc is not None else "unknown error"
+    return (
+        f"Provider '{prov}' failed on model '{model}' ({short_err}). "
+        f"Cross-provider fallback is disabled; check your {prov.upper()} credentials/quota "
+        f"or run '/key {prov} <API_KEY>' / '/model'."
+    )
+
+
 class ModelRouter:
-    """FR-15: Multi-provider model router with role selection, jittered 429/5xx backoff, failover, and budget cap."""
+    """FR-15: Multi-provider model router with role selection, strict provider isolation, jittered backoff, and budget cap."""
 
     def __init__(
         self,
@@ -163,12 +226,15 @@ class ModelRouter:
         budget_cap_usd: float = 0.60,
         max_retries: int = 4,
         role_models: dict[str, str] | None = None,
+        strict_provider: bool | None = None,
     ):
-        self.models = models
+        self.models = list(models)
         self.active_model = models[0] if models else ""
         self.budget_cap_usd = budget_cap_usd
         self.max_retries = max_retries
         self.role_models = role_models or self._load_role_models()
+        self.strict_provider = strict_provider
+        self._disabled_models: set[str] = set()
         self.total_tokens = 0
         self.total_cost_usd = 0.0
         self._lock = threading.Lock()
@@ -187,7 +253,13 @@ class ModelRouter:
         return {}
 
     def get_model_for_role(self, role: str) -> str:
-        return self.role_models.get(role.lower(), self.models[0])
+        chosen = self.role_models.get(role.lower())
+        if chosen and chosen not in self._disabled_models:
+            return chosen
+        for m in self.models:
+            if m not in self._disabled_models:
+                return m
+        return self.models[0] if self.models else ""
 
     def _sanitize_messages(self, messages: list[dict]) -> list[dict]:
         """Strip provider-specific extra fields and redact secrets before any LLM call."""
@@ -245,12 +317,47 @@ class ModelRouter:
         import litellm
         litellm.suppress_debug_info = True
         litellm.drop_params = True
+        logging.getLogger("LiteLLM").setLevel(logging.ERROR)
+        logging.getLogger("litellm").setLevel(logging.ERROR)
 
+        allow_cross = is_cross_provider_fallback_enabled()
         safe_messages = self._sanitize_messages(messages)
         chosen = preferred_model or (self.get_model_for_role(role) if role else None)
+        if chosen in self._disabled_models:
+            chosen = None
+
+        primary_ref = self.models[0] if self.models else (chosen or "")
+        active_prov = infer_provider_from_model(primary_ref) if primary_ref else ""
+        strict = (not allow_cross) and bool(self.strict_provider)
+        if strict and chosen and active_prov and infer_provider_from_model(chosen) != active_prov:
+            # Keep strict lock to primary provider when FORGE_MODEL/FORGE_PROVIDER is active
+            chosen = self.models[0] if self.models else chosen
+
         base_candidates = [chosen] + [m for m in self.models if m != chosen] if chosen else list(self.models)
-        candidate_models = list(dict.fromkeys(base_candidates))
+        if strict and active_prov:
+            base_candidates = [m for m in base_candidates if infer_provider_from_model(m) == active_prov]
+
+        explicit_primary = chosen or (base_candidates[0] if base_candidates else None)
+        ollama_ok: bool | None = None
+
+        candidate_models: list[str] = []
+        for m in dict.fromkeys(base_candidates):
+            if m in self._disabled_models:
+                continue
+            if m.startswith("ollama/") and m != explicit_primary:
+                if ollama_ok is None:
+                    ollama_ok = _is_ollama_available()
+                if not ollama_ok:
+                    continue
+            candidate_models.append(m)
+
+        if not candidate_models and allow_cross:
+            for fb in get_configured_fallback_models(exclude=list(self._disabled_models)):
+                if fb not in self._disabled_models:
+                    candidate_models.append(fb)
+
         last_error = None
+        disabled_during_call = False
 
         idx = 0
         while idx < len(candidate_models):
@@ -265,10 +372,16 @@ class ModelRouter:
                         "messages": safe_messages,
                         "timeout": 30,
                         "stream": True,
-                        "reasoning_effort": "low",
                     }
+                    if _supports_reasoning_effort(model):
+                        kwargs["reasoning_effort"] = "low"
                     if model.startswith("gemini/"):
-                        kwargs["thinking"] = {"type": "enabled", "budget_tokens": 512}
+                        gemini_key = clean_env_value(os.environ.get("GEMINI_API_KEY"))
+                        kwargs["api_key"] = gemini_key or os.environ.get("GEMINI_API_KEY")
+                        kwargs["vertex_project"] = None
+                        kwargs["vertex_location"] = None
+                        if "gemini-2.5" in model.lower():
+                            kwargs["thinking"] = {"type": "enabled", "budget_tokens": 512}
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
@@ -311,6 +424,14 @@ class ModelRouter:
                             cached_tokens_from_api=int(cached_toks),
                             prompt_tokens_from_api=int(prompt_toks),
                         )
+                        if disabled_during_call or (self.models and self.models[0] in self._disabled_models):
+                            self.models = [model] + [
+                                m for m in self.models if m != model and m not in self._disabled_models
+                            ]
+                            self.active_model = model
+                            for rk, rv in list(self.role_models.items()):
+                                if rv in self._disabled_models:
+                                    self.role_models[rk] = model
 
                     return response
 
@@ -318,7 +439,14 @@ class ModelRouter:
                     last_error = e
                     short_err = str(e).splitlines()[0][:120]
                     if not _is_retryable_error(e):
-                        print(f"  [Router] {model} non-retryable error ({short_err}); failing over")
+                        disabled_during_call = True
+                        with self._lock:
+                            self._disabled_models.add(model)
+                            self.models = [m for m in self.models if m not in self._disabled_models]
+                            for rk, rv in list(self.role_models.items()):
+                                if rv == model:
+                                    self.role_models.pop(rk, None)
+                        print(f"  [Router] {model} non-retryable error ({short_err}); disabled for session, failing over")
                         break  # Fail over immediately on non-retryable error
                     if attempt + 1 < self.max_retries:
                         if _is_rate_limit_error(e) or getattr(e, "status_code", None) == 503:
@@ -336,14 +464,28 @@ class ModelRouter:
                     else:
                         print(f"  [Router] {model} exhausted {self.max_retries} attempt(s) ({short_err})")
 
-            if last_error is not None and _is_rate_limit_error(last_error):
-                for fb_model in get_configured_fallback_models(exclude=candidate_models):
-                    candidate_models.append(fb_model)
+            if allow_cross and last_error is not None and (
+                _is_rate_limit_error(last_error) or _is_non_retryable_model_error(last_error)
+            ):
+                exclude_set = set(candidate_models) | set(self._disabled_models)
+                for fb_model in get_configured_fallback_models(exclude=list(exclude_set)):
+                    if fb_model.startswith("ollama/"):
+                        if ollama_ok is None:
+                            ollama_ok = _is_ollama_available()
+                        if not ollama_ok:
+                            continue
+                    if fb_model not in candidate_models:
+                        candidate_models.append(fb_model)
                 if idx + 1 < len(candidate_models):
                     next_model = candidate_models[idx + 1]
                     src_label = "primary model" if idx == 0 else model
-                    print(f"  [Router] Rate limit on {src_label}; failing over to {next_model}")
+                    reason = "Rate limit" if _is_rate_limit_error(last_error) else "Unavailable model"
+                    print(f"  [Router] {reason} on {src_label}; failing over to {next_model}")
 
             idx += 1
 
-        raise RuntimeError(f"All providers failed. Last error: {last_error}")
+        failed_model = candidate_models[-1] if candidate_models else (primary_ref or "unknown")
+        failed_prov = infer_provider_from_model(failed_model) or "unknown"
+        hint = _format_provider_error_hint(failed_prov, failed_model, last_error)
+        print(f"  [Router] {hint}")
+        raise RuntimeError(f"All providers failed. {hint} Last error: {last_error}")

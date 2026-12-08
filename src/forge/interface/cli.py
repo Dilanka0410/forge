@@ -1,19 +1,26 @@
 from forge.config import (
     PROVIDER_CATALOG,
+    clean_env_value,
     get_configured_providers,
     get_provider_key,
     get_startup_models,
     has_any_api_key,
+    infer_provider_from_model,
+    is_cross_provider_fallback_enabled,
+    is_forge_model_ready,
     load_forge_env,
     mask_api_key,
+    remove_provider_key,
     save_active_model,
     save_provider_key,
     set_active_model,
+    set_env_var_in_file,
     set_provider_api_key,
 )
 
 load_forge_env()
 
+import builtins
 import json
 import os
 import sys
@@ -39,11 +46,95 @@ from forge.interface.dashboard import start_dashboard
 
 app = typer.Typer(help="FORGE - Autonomous Multi-Agent Software Engineering CLI")
 console = Console()
+_ORIGINAL_INPUT = builtins.input
+_ORIGINAL_PROMPT_ASK_FUNC = getattr(Prompt.ask, "__func__", Prompt.ask)
 
 DEFAULT_MODELS = [
-    "openai/gpt-4o-mini",
-    "groq/llama-3.3-70b-versatile",
+    "gemini/gemini-2.5-flash",
 ]
+
+
+def prompt_masked_secret(
+    prompt_label: str,
+    active_console: Console | None = None,
+) -> str:
+    """Prompt for a secret showing `*` per character in interactive TTYs, safe in non-TTY/tests."""
+    if builtins.input is not _ORIGINAL_INPUT:
+        return builtins.input(prompt_label)
+    if getattr(Prompt.ask, "__func__", Prompt.ask) is not _ORIGINAL_PROMPT_ASK_FUNC:
+        clean_label = prompt_label.rstrip().rstrip(":")
+        return Prompt.ask(
+            clean_label,
+            default="",
+            password=True,
+            show_default=False,
+            console=active_console or console,
+        )
+    if not (sys.stdin and sys.stdin.isatty()):
+        return builtins.input(prompt_label)
+
+    sys.stdout.write(prompt_label)
+    sys.stdout.flush()
+    buf: list[str] = []
+
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "".join(buf)
+            if ch == "\x03":
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                raise KeyboardInterrupt
+            if ch in ("\x08", "\x7f"):
+                if buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            if ch and ch.isprintable():
+                buf.extend(ch)
+                sys.stdout.write("*" * len(ch))
+                sys.stdout.flush()
+    else:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            while True:
+                ch = sys.stdin.read(1)
+                if not ch or ch in ("\r", "\n"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "".join(buf)
+                if ch == "\x03":
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    raise KeyboardInterrupt
+                if ch in ("\x08", "\x7f"):
+                    if buf:
+                        buf.pop()
+                        sys.stdout.write("\b \b")
+                        sys.stdout.flush()
+                    continue
+                if ch == "\x1b":
+                    continue
+                if ch and ch.isprintable():
+                    buf.extend(ch)
+                    sys.stdout.write("*" * len(ch))
+                    sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
 def load_custom_slash_command(raw_input: str) -> str | None:
@@ -66,42 +157,102 @@ def run_model_setup_wizard(
     router: ModelRouter,
     active_console: Console | None = None,
     env_path: Path | None = None,
+    allow_resume: bool = False,
 ) -> str | None:
-    """Interactive Provider -> API Key -> Model selection wizard."""
+    """Interactive Provider -> API Key -> Model selection wizard (6 options + fast resume)."""
     c = active_console or console
     providers = list(PROVIDER_CATALOG.items())
+    saved_model, can_resume = is_forge_model_ready()
+
     c.print("\n[bold cyan]FORGE Provider & Model Setup[/bold cyan]")
+    if allow_resume and can_resume:
+        c.print(
+            f"[bold green]Current model: {saved_model}[/bold green] "
+            "— Press Enter to start immediately, or pick a number (1-6) to switch:"
+        )
     for idx, (_key, info) in enumerate(providers, start=1):
         c.print(f"  {idx}. {info['label']}")
+    c.print("  6. Custom Model (Any LiteLLM ID)")
 
     try:
-        p_choice = Prompt.ask(
-            "Select provider",
-            choices=[str(i) for i in range(1, len(providers) + 1)],
-            default="1",
-            console=c,
-        )
+        if allow_resume and can_resume:
+            while True:
+                p_choice = clean_env_value(
+                    Prompt.ask(
+                        "Select provider (1-6, or Enter to resume)",
+                        default="",
+                        show_default=False,
+                        console=c,
+                    )
+                )
+                if p_choice == "":
+                    active = save_active_model(saved_model, router=router, env_path=env_path)
+                    c.print(f"[green]✔ Active model: {active}[/green]")
+                    return active
+                if p_choice in ("1", "2", "3", "4", "5", "6"):
+                    break
+                c.print("[yellow]Please press Enter or choose 1-6.[/yellow]")
+        else:
+            p_choice = Prompt.ask(
+                "Select provider",
+                choices=["1", "2", "3", "4", "5", "6"],
+                default="1",
+                console=c,
+            )
+
+        if p_choice == "6":
+            selected_model = clean_env_value(
+                Prompt.ask(
+                    "Enter LiteLLM model ID (e.g. openrouter/..., mistral/..., gemini/...)",
+                    console=c,
+                )
+            )
+            if not selected_model:
+                c.print("[yellow]Model ID not provided; setup cancelled.[/yellow]")
+                return None
+            env_var_name = clean_env_value(
+                Prompt.ask(
+                    "Optional API key env var name (e.g. OPENROUTER_API_KEY, Enter to skip)",
+                    default="",
+                    show_default=False,
+                    console=c,
+                )
+            )
+            if env_var_name:
+                api_val = clean_env_value(
+                    prompt_masked_secret(
+                        f"Enter value for {env_var_name} (Enter to skip): ",
+                        active_console=c,
+                    )
+                )
+                if api_val:
+                    set_env_var_in_file(env_var_name, api_val, env_path=env_path)
+            inferred = infer_provider_from_model(selected_model) or "custom"
+            active = save_active_model(selected_model, router=router, env_path=env_path, provider=inferred)
+            c.print(f"[green]✔ Active Provider: Custom ({inferred}) | Model: {active}[/green]")
+            return active
+
         prov_key, info = providers[int(p_choice) - 1]
 
         if info["env"] is not None:
             existing = get_provider_key(prov_key)
             if existing:
                 c.print(f"  Existing {info['env']}: [dim]{mask_api_key(existing)}[/dim]")
-                new_key = Prompt.ask(
-                    "Press Enter to keep existing key, or paste a new API key to replace",
-                    default="",
-                    password=True,
-                    show_default=False,
-                    console=c,
-                ).strip()
+                new_key = clean_env_value(
+                    prompt_masked_secret(
+                        "Press Enter to keep existing key, or paste a new API key to replace: ",
+                        active_console=c,
+                    )
+                )
                 if new_key:
                     save_provider_key(prov_key, new_key, env_path=env_path)
             else:
-                entered = Prompt.ask(
-                    f"Enter your {info['label']} API key",
-                    password=True,
-                    console=c,
-                ).strip()
+                entered = clean_env_value(
+                    prompt_masked_secret(
+                        f"Enter your {info['label']} API key: ",
+                        active_console=c,
+                    )
+                )
                 if not entered:
                     c.print("[yellow]API key not provided; setup cancelled.[/yellow]")
                     return None
@@ -123,9 +274,11 @@ def run_model_setup_wizard(
         if int(m_choice) <= len(models):
             selected_model = models[int(m_choice) - 1]
         else:
-            selected_model = Prompt.ask("Enter custom model ID", default=models[0], console=c).strip()
+            selected_model = clean_env_value(
+                Prompt.ask("Enter custom model ID", default=models[0], console=c)
+            )
 
-        active = save_active_model(selected_model, router=router, env_path=env_path)
+        active = save_active_model(selected_model, router=router, env_path=env_path, provider=prov_key)
         c.print(f"[green]✔ Active Provider: {info['label']} | Model: {active}[/green]")
         return active
     except (EOFError, KeyboardInterrupt):
@@ -200,6 +353,13 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
                 console.print(f"  - {info['provider']} ({info['env_var']}): {status_str}")
             console.print("  - ollama (local): no key required (use '/model ollama' or '/model ollama/<name>')")
             return True
+        if len(parts) == 3 and parts[1].lower() in ("remove", "clear", "delete"):
+            try:
+                env_var, saved_path = remove_provider_key(parts[2])
+                console.print(f"[green]Removed {env_var} from os.environ and {saved_path}.[/green]")
+            except ValueError as e:
+                console.print(f"[red]{e}[/red]")
+            return True
         if len(parts) == 3:
             try:
                 env_var, default_model, saved_path = set_provider_api_key(parts[1], parts[2])
@@ -211,7 +371,7 @@ def handle_slash_command(cmd: str, router: ModelRouter, agent: AgentLoop) -> boo
             except ValueError as e:
                 console.print(f"[red]{e}[/red]")
             return True
-        console.print("[yellow]Usage: /key <provider> <api_key> | /key status[/yellow]")
+        console.print("[yellow]Usage: /key <provider> <api_key> | /key remove <provider> | /key status[/yellow]")
         return True
 
     if cmd == "/setup":
@@ -277,7 +437,11 @@ def main(
     run_hooks("SessionStart", {"headless": headless, "resume": resume, "jsonrpc": jsonrpc})
     stream_json = output_format.lower() == "stream-json"
 
-    router = ModelRouter(models=get_startup_models(DEFAULT_MODELS), budget_cap_usd=0.60)
+    router = ModelRouter(
+        models=get_startup_models(DEFAULT_MODELS),
+        budget_cap_usd=0.60,
+        strict_provider=not is_cross_provider_fallback_enabled(),
+    )
     agent = AgentLoop(router=router, stream_json=stream_json)
 
     if resume:
@@ -368,9 +532,9 @@ def main(
         "[bold green]FORGE Interactive Mode[/bold green] "
         "(Commands: '/setup', '/key', '/model', '/mode', '/plan', '/skill', '/remember', '/verify', '/rewind', '/compact', '/cost', 'exit')"
     )
-    if sys.stdin and sys.stdin.isatty() and not has_any_api_key() and not os.environ.get("FORGE_MODEL", "").strip():
-        run_model_setup_wizard(router, active_console=console)
-    elif not has_any_api_key():
+    if sys.stdin and sys.stdin.isatty():
+        run_model_setup_wizard(router, active_console=console, allow_resume=True)
+    elif not has_any_api_key() and not os.environ.get("FORGE_MODEL", "").strip():
         console.print("[yellow]No API key found. Run '/key gemini <YOUR_KEY>' or '/key openai <YOUR_KEY>' to get started.[/yellow]")
 
     def _exec_turn(p_text: str) -> str:

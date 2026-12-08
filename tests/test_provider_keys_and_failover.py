@@ -84,6 +84,7 @@ def test_key_saving_masking_and_model_alias_switching(tmp_path, monkeypatch):
 
 
 def test_router_cross_provider_rate_limit_auto_failover(monkeypatch, capsys):
+    monkeypatch.setenv("FORGE_ALLOW_CROSS_PROVIDER_FALLBACK", "1")
     monkeypatch.setenv("GEMINI_API_KEY", "AIza_fallback_key")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-primary-key")
     monkeypatch.setenv("GROQ_API_KEY", "gsk_secondary_key")
@@ -159,8 +160,8 @@ def test_interactive_provider_key_model_wizard_and_canonical_helpers(tmp_path, m
     router = ModelRouter(models=get_startup_models())
     agent = AgentLoop(router=router, auto_verify=False)
 
-    # 1. Run `/model` (no args): select 1 (Gemini) -> paste key -> select 2 (gemini-2.5-pro)
-    answers = iter(["1", "AIzaWizardKey123xyz", "2"])
+    # 1. Run `/model` (no args): select 1 (Gemini) -> paste key -> select 3 (gemini-2.5-pro)
+    answers = iter(["1", "AIzaWizardKey123xyz", "3"])
     monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers))
     assert handle_slash_command("/model", router, agent) is True
     assert get_provider_key("gemini") == "AIzaWizardKey123xyz"
@@ -176,15 +177,15 @@ def test_interactive_provider_key_model_wizard_and_canonical_helpers(tmp_path, m
     assert handle_slash_command("/key", router, agent) is True
     assert "AIza****xyz" in buf.getvalue()
 
-    # 2. Run `/setup`: keep existing key (""), choose custom model string (3 -> "gemini/gemini-2.5-flash-lite")
-    answers2 = iter(["1", "", "3", "gemini/gemini-2.5-flash-lite"])
+    # 2. Run `/setup`: keep existing key (""), choose custom model string (4 -> "gemini/gemini-2.5-flash-lite")
+    answers2 = iter(["1", "", "4", "gemini/gemini-2.5-flash-lite"])
     monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers2))
     assert handle_slash_command("/setup", router, agent) is True
     assert get_provider_key("gemini") == "AIzaWizardKey123xyz"
     assert router.active_model == "gemini/gemini-2.5-flash-lite"
 
-    # 3. Select Ollama (5): skips API key prompt and selects ollama/qwen2.5-coder:7b
-    answers3 = iter(["5", "1"])
+    # 3. Select Ollama (4): skips API key prompt and selects ollama/qwen2.5-coder:7b
+    answers3 = iter(["4", "1"])
     monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: next(answers3))
     assert handle_slash_command("/setup", router, agent) is True
     assert router.active_model == "ollama/qwen2.5-coder:7b"
@@ -197,4 +198,372 @@ def test_interactive_provider_key_model_wizard_and_canonical_helpers(tmp_path, m
     monkeypatch.setattr("forge.interface.cli.Prompt.ask", lambda *a, **kw: (_ for _ in ()).throw(EOFError()))
     assert handle_slash_command("/setup", router, agent) is True
     assert "Setup cancelled" in buf.getvalue()
+
+
+def test_env_key_quote_and_whitespace_stripping(tmp_path, monkeypatch):
+    from forge.config import (
+        clean_env_value,
+        get_provider_key,
+        load_forge_env,
+        save_provider_key,
+    )
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        'GEMINI_API_KEY=" \'AIzaEnvQuoted99\' \r"\n'
+        "OPENAI_API_KEY='  sk-env-quoted-123  '\n"
+        "GROQ_API_KEY=  gsk_spaced_456  \n"
+        'ANTHROPIC_API_KEY="sk-ant-quoted-789"\n',
+        encoding="utf-8",
+    )
+    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY", "FORGE_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("forge.config._REPO_ENV_PATH", env_file)
+    monkeypatch.setattr("forge.config.resolve_writable_env_path", lambda preferred=None: preferred or env_file)
+
+    assert clean_env_value('  "AIzaTest\r\n"  ') == "AIzaTest"
+    load_forge_env()
+    assert get_provider_key("gemini") == "AIzaEnvQuoted99"
+    assert get_provider_key("openai") == "sk-env-quoted-123"
+    assert get_provider_key("groq") == "gsk_spaced_456"
+    assert get_provider_key("anthropic") == "sk-ant-quoted-789"
+
+    save_provider_key("gemini", '  "AIzaSavedClean42\r\n"  ', env_path=env_file)
+    assert os.environ["GEMINI_API_KEY"] == "AIzaSavedClean42"
+    assert "GEMINI_API_KEY=AIzaSavedClean42" in env_file.read_text(encoding="utf-8")
+
+
+def test_router_session_dead_model_circuit_breaker_ai_studio_reasoning_and_ollama_gate(monkeypatch):
+    import urllib.request
+
+    monkeypatch.setenv("GEMINI_API_KEY", ' "AIzaStudioKey99" \n')
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-healthy-openai")
+    monkeypatch.delenv("OLLAMA_API_BASE", raising=False)
+    monkeypatch.setattr("forge.orchestrator.router.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("connection refused")),
+    )
+
+    seen_calls: list[dict] = []
+
+    def fake_completion(**kwargs):
+        seen_calls.append(dict(kwargs))
+        model = kwargs["model"]
+        if model == "gemini/dead-model":
+            raise litellm.NotFoundError(
+                message="404 This model models/dead-model is not found",
+                llm_provider="vertex_ai",
+                model=model,
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=f"ok from {model}", tool_calls=None))],
+            usage=SimpleNamespace(total_tokens=12, prompt_tokens=5),
+        )
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: 0.0001)
+
+    # 1. Dead model NotFoundError blacklists it, skips unreachable ollama/*, and promotes gpt-4o-mini
+    router = ModelRouter(
+        models=["gemini/dead-model", "ollama/qwen2.5-coder:7b", "openai/gpt-4o-mini"],
+        role_models={"coder": "gemini/dead-model"},
+        max_retries=2,
+    )
+    resp1 = router.chat([{"role": "user", "content": "step 1"}], role="coder")
+    assert resp1.choices[0].message.content == "ok from openai/gpt-4o-mini"
+    assert "gemini/dead-model" in router._disabled_models
+    assert router.models[0] == "openai/gpt-4o-mini"
+    assert router.active_model == "openai/gpt-4o-mini"
+    assert [c["model"] for c in seen_calls] == ["gemini/dead-model", "openai/gpt-4o-mini"]
+    # gpt-4o-mini must NOT receive reasoning_effort
+    assert "reasoning_effort" not in seen_calls[1]
+    # gemini/* must explicitly pass stripped api_key and vertex_project=None / vertex_location=None
+    assert seen_calls[0]["api_key"] == "AIzaStudioKey99"
+    assert seen_calls[0]["vertex_project"] is None
+    assert seen_calls[0]["vertex_location"] is None
+
+    # 2. Step 2 / subagent call even with preferred_model="gemini/dead-model" NEVER retries dead model
+    seen_calls.clear()
+    resp2 = router.chat(
+        [{"role": "user", "content": "step 2"}],
+        preferred_model="gemini/dead-model",
+        role="coder",
+    )
+    assert resp2.choices[0].message.content == "ok from openai/gpt-4o-mini"
+    assert [c["model"] for c in seen_calls] == ["openai/gpt-4o-mini"]
+
+    # 3. Gemini 2.5 gets reasoning_effort="low" + AI Studio auth
+    seen_calls.clear()
+    router2 = ModelRouter(models=["gemini/gemini-2.5-flash"])
+    router2.chat([{"role": "user", "content": "hi"}])
+    assert seen_calls[0]["reasoning_effort"] == "low"
+    assert seen_calls[0]["api_key"] == "AIzaStudioKey99"
+    assert seen_calls[0]["vertex_project"] is None
+    assert seen_calls[0]["vertex_location"] is None
+
+
+def test_verify_project_prefers_workspace_venv_over_uv_and_sets_pythonpath(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from forge.orchestrator.verify import detect_verification_commands, run_self_verification
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='venvfirst'\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "mod.py").write_text("VAL = 7\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_mod.py").write_text(
+        "from app.mod import VAL\n\ndef test_val():\n    assert VAL == 7\n",
+        encoding="utf-8",
+    )
+
+    # Create workspace .venv executable alongside uv.lock
+    if os.name == "nt":
+        venv_py = tmp_path / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_py = tmp_path / ".venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/uv" if cmd == "uv" else None)
+    cmds = detect_verification_commands()
+    expected_cmd = f'"{venv_py}" -m pytest -x -q --tb=short'
+    assert any(c["stage"] == "test" and c["command"] == expected_cmd for c in cmds)
+
+    # Mock subprocess.run to verify test command + PYTHONPATH=.
+    seen_subprocs: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_subprocs.append(
+            {
+                "cmd": cmd,
+                "env": kwargs.get("env", {}),
+                "cwd": kwargs.get("cwd"),
+            }
+        )
+        return SimpleNamespace(returncode=0, stdout="1 passed in 0.12s\n", stderr="")
+
+    monkeypatch.setattr("forge.orchestrator.verify.subprocess.run", fake_run)
+    report = run_self_verification()
+    assert report["all_passed"] is True
+    test_call = seen_subprocs[0]
+    assert test_call["env"].get("PYTHONPATH", "").startswith(".")
+    assert str(venv_py) in test_call["cmd"]
+    assert str(tmp_path) in str(test_call["cwd"])
+    assert Path(sys.executable).name.lower().startswith("python")
+
+
+def test_startup_interactive_selector_fast_resume_custom_and_nontty(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from forge.config import get_provider_key
+    from forge.interface import cli as cli_mod
+
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr("forge.config.resolve_writable_env_path", lambda preferred=None: preferred or env_file)
+    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "FORGE_MODEL", "FORGE_PROVIDER"):
+        monkeypatch.delenv(k, raising=False)
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=140, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "console", test_console)
+    monkeypatch.setattr(cli_mod.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli_mod.sys, "stdout", SimpleNamespace(isatty=lambda: False))
+
+    # 1. Fresh TTY startup: automatically runs 6-option selector before `You >` without typing /model
+    created_routers: list[ModelRouter] = []
+    orig_agent_init = cli_mod.AgentLoop.__init__
+
+    def spy_agent_init(self, router, *args, **kwargs):
+        created_routers.append(router)
+        return orig_agent_init(self, router, *args, **kwargs)
+
+    monkeypatch.setattr(cli_mod.AgentLoop, "__init__", spy_agent_init)
+    answers = iter(["1", ' "AIzaStartKey77" ', "2"])
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: next(answers))
+    monkeypatch.setattr(test_console, "input", lambda *a, **kw: "exit")
+
+    cli_mod.main(
+        prompt=None,
+        headless=False,
+        output_format="text",
+        resume=False,
+        mcp_server=False,
+        jsonrpc=False,
+        dashboard=False,
+        port=8765,
+        replay=None,
+    )
+
+    out_txt = buf.getvalue()
+    assert "6. Custom Model (Any LiteLLM ID)" in out_txt
+    assert get_provider_key("gemini") == "AIzaStartKey77"
+    assert os.environ["FORGE_MODEL"] == "gemini/gemini-3-flash-preview"
+    assert os.environ["FORGE_PROVIDER"] == "gemini"
+    assert created_routers[-1].models == ["gemini/gemini-3-flash-preview"]
+    env_saved = env_file.read_text(encoding="utf-8")
+    assert "GEMINI_API_KEY=AIzaStartKey77" in env_saved
+    assert "FORGE_MODEL=gemini/gemini-3-flash-preview" in env_saved
+    assert "FORGE_PROVIDER=gemini" in env_saved
+
+    # 2. Fast-resume when FORGE_MODEL + matching key already exist: pressing Enter resumes immediately
+    buf2 = io.StringIO()
+    test_console2 = Console(file=buf2, width=140, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "console", test_console2)
+    resume_answers = iter([""])
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: next(resume_answers))
+    monkeypatch.setattr(test_console2, "input", lambda *a, **kw: "exit")
+
+    cli_mod.main(
+        prompt=None,
+        headless=False,
+        output_format="text",
+        resume=False,
+        mcp_server=False,
+        jsonrpc=False,
+        dashboard=False,
+        port=8765,
+        replay=None,
+    )
+    out2 = buf2.getvalue()
+    assert "Current model: gemini/gemini-3-flash-preview — Press Enter to start immediately, or pick a number (1-6) to switch:" in out2
+    assert created_routers[-1].active_model == "gemini/gemini-3-flash-preview"
+
+    # 3. Option 6 (Custom Model) saves model + FORGE_PROVIDER + optional env key
+    custom_answers = iter(["6", "openrouter/deepseek/deepseek-r1", "OPENROUTER_API_KEY", "or-secret-999"])
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: next(custom_answers))
+    r_custom = ModelRouter(models=get_startup_models())
+    selected = cli_mod.run_model_setup_wizard(r_custom, active_console=test_console2, env_path=env_file, allow_resume=False)
+    assert selected == "openrouter/deepseek/deepseek-r1"
+    assert os.environ["OPENROUTER_API_KEY"] == "or-secret-999"
+    assert os.environ["FORGE_PROVIDER"] == "openrouter"
+    assert r_custom.models == ["openrouter/deepseek/deepseek-r1"]
+
+    # 4. Non-TTY headless run skips prompt completely and uses FORGE_MODEL directly
+    buf3 = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=buf3, width=120, force_terminal=False))
+    monkeypatch.setattr(cli_mod.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setenv("FORGE_MODEL", "gemini/gemini-3-flash-preview")
+    monkeypatch.setattr(cli_mod.Prompt, "ask", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Prompt should not run in non-TTY")))
+    monkeypatch.setattr(cli_mod.AgentLoop, "run_turn", lambda self, p: f"used:{self.router.models}")
+    runner = CliRunner()
+    res = runner.invoke(cli_mod.app, ["-p", "Hello"])
+    assert res.exit_code == 0
+    assert "gemini/gemini-3-flash-preview" in buf3.getvalue()
+    assert "openai/gpt-4o-mini" not in buf3.getvalue()
+
+
+def test_strict_provider_isolation_disables_openai_fallback_and_key_remove(tmp_path, monkeypatch):
+    import pytest
+    from forge.config import get_provider_key
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OPENAI_API_KEY=sk-unwanted-openai\nGEMINI_API_KEY=AIzaInvalidKey\nGROQ_API_KEY=gsk-clear-me\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("forge.config.resolve_writable_env_path", lambda preferred=None: preferred or env_file)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unwanted-openai")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaInvalidKey")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-clear-me")
+    monkeypatch.setenv("FORGE_MODEL", "gemini/gemini-2.5-flash")
+    monkeypatch.setenv("FORGE_PROVIDER", "gemini")
+    monkeypatch.delenv("FORGE_ALLOW_CROSS_PROVIDER_FALLBACK", raising=False)
+
+    # 1. Startup models locked strictly to FORGE_MODEL (no OpenAI appended)
+    startup_models = get_startup_models(["openai/gpt-4o-mini", "groq/llama-3.3-70b-versatile"])
+    assert startup_models == ["gemini/gemini-2.5-flash"]
+
+    # 2. Failure on active Gemini model raises clear Gemini error and NEVER falls back to OpenAI
+    seen_models: list[str] = []
+
+    def fake_completion(**kwargs):
+        seen_models.append(kwargs["model"])
+        raise litellm.AuthenticationError(
+            message="API key not valid for Gemini",
+            llm_provider="gemini",
+            model=kwargs["model"],
+        )
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    router = ModelRouter(models=startup_models, strict_provider=True, max_retries=2)
+    with pytest.raises(RuntimeError) as exc_info:
+        router.chat([{"role": "user", "content": "hi"}])
+
+    assert seen_models == ["gemini/gemini-2.5-flash"]
+    assert "openai/gpt-4o-mini" not in seen_models
+    err_msg = str(exc_info.value)
+    assert "Provider 'gemini' failed" in err_msg
+    assert "Cross-provider fallback is disabled" in err_msg
+
+    # 3. `/key remove openai` and `/key clear groq` delete keys from os.environ and .env
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=120, force_terminal=False)
+    monkeypatch.setattr("forge.interface.cli.console", test_console)
+    agent = AgentLoop(router=router, auto_verify=False)
+
+    assert handle_slash_command("/key remove openai", router, agent) is True
+    assert get_provider_key("openai") == ""
+    assert "OPENAI_API_KEY" not in os.environ
+    assert "OPENAI_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+    assert handle_slash_command("/key clear groq", router, agent) is True
+    assert "GROQ_API_KEY" not in os.environ
+    assert "GROQ_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+
+def test_prompt_masked_secret_live_asterisks_backspace_and_nontty_safety(monkeypatch):
+    import sys
+    import pytest
+    from forge.interface import cli as cli_mod
+
+    # 1. Interactive TTY character-by-character masking + backspace + special prefix ignore + Enter
+    fake_out = io.StringIO()
+    monkeypatch.setattr(cli_mod.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli_mod.sys, "stdout", fake_out)
+
+    # Sequence: "A", "I", "x", "\x08" (backspace 'x'), "\xe0", "H" (arrow prefix ignored), "z", "a", "\r"
+    if os.name == "nt":
+        import msvcrt
+
+        keystrokes = iter(["A", "I", "x", "\x08", "\xe0", "H", "z", "a", "\r"])
+        monkeypatch.setattr(msvcrt, "getwch", lambda: next(keystrokes))
+    else:
+        import termios
+        import tty
+
+        keystrokes = iter(["A", "I", "x", "\x7f", "z", "a", "\n"])
+        monkeypatch.setattr(cli_mod.sys.stdin, "fileno", lambda: 0)
+        monkeypatch.setattr(cli_mod.sys.stdin, "read", lambda n=1: next(keystrokes))
+        monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+        monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, attrs: None)
+        monkeypatch.setattr(tty, "setraw", lambda fd: None)
+
+    secret = cli_mod.prompt_masked_secret("Enter your Google Gemini API key: ")
+    assert secret == "AIza"
+    out_str = fake_out.getvalue()
+    assert out_str.startswith("Enter your Google Gemini API key: ")
+    assert "***\b \b**\n" in out_str
+
+    # 2. Ctrl+C (\x03) raises KeyboardInterrupt cleanly
+    if os.name == "nt":
+        import msvcrt
+
+        ctrl_seq = iter(["\x03"])
+        monkeypatch.setattr(msvcrt, "getwch", lambda: next(ctrl_seq))
+        with pytest.raises(KeyboardInterrupt):
+            cli_mod.prompt_masked_secret("Key: ")
+
+    # 3. Non-TTY falls back cleanly to builtins.input
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr("builtins.input", lambda label="": "sk-fallback-input")
+    assert cli_mod.prompt_masked_secret("Enter key: ") == "sk-fallback-input"
+
+
+
 

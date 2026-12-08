@@ -5,7 +5,19 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from forge.sandbox import guard as _guard_mod
 from forge.sandbox.guard import WORKSPACE_ROOT, build_non_interactive_env, redact_secrets
+
+_INITIAL_WORKSPACE_ROOT = WORKSPACE_ROOT
+
+
+def _effective_workspace_root() -> Path:
+    """Resolve current workspace root honoring monkeypatched WORKSPACE_ROOT or runtime chdir."""
+    if WORKSPACE_ROOT != _INITIAL_WORKSPACE_ROOT:
+        return WORKSPACE_ROOT
+    if _guard_mod.WORKSPACE_ROOT != _INITIAL_WORKSPACE_ROOT:
+        return _guard_mod.WORKSPACE_ROOT
+    return Path.cwd().resolve()
 
 
 def _resolve_venv_python(root: Path) -> Path | None:
@@ -19,16 +31,17 @@ def _resolve_venv_python(root: Path) -> Path | None:
     return None
 
 
-def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, str]]:
+def detect_verification_commands(root: Path | None = None) -> list[dict[str, str]]:
     """FR-13: Auto-detect project build, lint, type-check, and test commands."""
+    target_root = root if root is not None else _effective_workspace_root()
     commands: list[dict[str, str]] = []
     py = f'"{sys.executable}"'
-    has_uv_lock = (root / "uv.lock").exists()
-    has_venv = (root / ".venv").is_dir()
+    has_uv_lock = (target_root / "uv.lock").exists()
+    has_venv = (target_root / ".venv").is_dir()
     is_python_project = (
-        (root / "pyproject.toml").exists()
-        or (root / "pytest.ini").exists()
-        or (root / "tests").is_dir()
+        (target_root / "pyproject.toml").exists()
+        or (target_root / "pytest.ini").exists()
+        or (target_root / "tests").is_dir()
         or has_uv_lock
         or has_venv
     )
@@ -38,11 +51,11 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
             commands.append({"stage": "lint", "command": "ruff check ."})
         if shutil.which("mypy"):
             commands.append({"stage": "typecheck", "command": "mypy src"})
-        venv_py = _resolve_venv_python(root)
-        if has_uv_lock and shutil.which("uv"):
-            test_cmd = "uv run python -m pytest -x -q --tb=short"
-        elif venv_py is not None:
+        venv_py = _resolve_venv_python(target_root)
+        if venv_py is not None:
             test_cmd = f'"{venv_py}" -m pytest -x -q --tb=short'
+        elif has_uv_lock and shutil.which("uv"):
+            test_cmd = "uv run python -m pytest -x -q --tb=short"
         elif has_uv_lock or has_venv:
             test_cmd = f"{py} -m pytest -x -q --tb=short"
         elif shutil.which("pytest"):
@@ -51,9 +64,9 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
             test_cmd = f"{py} -m pytest -x -q --tb=short"
         commands.append({"stage": "test", "command": test_cmd})
 
-    if (root / "package.json").exists():
+    if (target_root / "package.json").exists():
         try:
-            pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
+            pkg = json.loads((target_root / "package.json").read_text(encoding="utf-8"))
             scripts = pkg.get("scripts", {})
             if "lint" in scripts:
                 commands.append({"stage": "lint", "command": "npm run lint"})
@@ -66,11 +79,11 @@ def detect_verification_commands(root: Path = WORKSPACE_ROOT) -> list[dict[str, 
         except Exception:
             pass
 
-    if (root / "go.mod").exists():
+    if (target_root / "go.mod").exists():
         commands.append({"stage": "build", "command": "go build ./..."})
         commands.append({"stage": "test", "command": "go test ./..."})
 
-    if (root / "Cargo.toml").exists():
+    if (target_root / "Cargo.toml").exists():
         commands.append({"stage": "build", "command": "cargo check"})
         commands.append({"stage": "test", "command": "cargo test"})
 
@@ -106,7 +119,8 @@ def _format_verification_output(raw_out: str, passed: bool, max_chars: int = 350
 
 def run_self_verification() -> dict:
     """FR-13: Execute build/lint/typecheck/test commands and collect git diff evidence."""
-    cmds = detect_verification_commands(WORKSPACE_ROOT)
+    target_root = _effective_workspace_root()
+    cmds = detect_verification_commands(target_root)
     if not cmds:
         return {"status": "no_checks_detected", "all_passed": True, "results": [], "diff_stat": ""}
 
@@ -122,7 +136,7 @@ def run_self_verification() -> dict:
             proc = subprocess.run(
                 item["command"],
                 shell=True,
-                cwd=str(WORKSPACE_ROOT),
+                cwd=str(target_root),
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -153,7 +167,7 @@ def run_self_verification() -> dict:
 
     diff_proc = subprocess.run(
         ["git", "diff", "--stat"],
-        cwd=str(WORKSPACE_ROOT),
+        cwd=str(target_root),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
